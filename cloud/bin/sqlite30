@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+umask 077
+cd /srv/agrobot
+exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session --cap-drop ALL --clearenv \
+ --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+ --dev /dev --size 134217728 --tmpfs /tmp --setenv HOME /tmp --setenv LANG C.UTF-8 \
+ --ro-bind /srv/agrobot/qa /srv/agrobot/qa --ro-bind /srv/agrobot/.local/share/uv/python /srv/agrobot/.local/share/uv/python \
+ --ro-bind /srv/agrobot/code/agrobot /srv/agrobot/code/agrobot \
+ --ro-bind /srv/agrobot/bin/real_read30.py /srv/agrobot/code/.agro/support/linux/real_read30.py \
+ --chdir /srv/agrobot/code --remount-ro / -- /srv/agrobot/qa/bin/python -I -B /srv/agrobot/code/.agro/support/linux/real_read30.py

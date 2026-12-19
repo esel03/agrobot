@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+base=/srv/agrobot
+cd "$base"
+[[ $# == 1 ]]
+case "$1" in
+4b|14b|32b|whisper|compare14b|compare32b) task=$1;;
+*) exit 64;;
+esac
+exec 8>jobs/gpu.lock
+flock -w 420 8
+run=$(date -u +%Y%m%dT%H%M%S.%N)
+pkgs="$base/venv/lib/python3.11/site-packages"
+lib="$pkgs/nvidia/cublas/lib:$pkgs/nvidia/cudnn/lib:$pkgs/nvidia/cuda_runtime/lib:$pkgs/nvidia/cuda_nvrtc/lib:$pkgs/llama_cpp/lib"
+cmd=(/usr/bin/bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session --cap-drop ALL --clearenv
+ --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc/ld.so.cache /etc/ld.so.cache
+ --ro-bind /sys /sys --proc /proc --dev /dev --size 1073741824 --tmpfs /tmp --size 268435456 --tmpfs /dev/shm
+ --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv TMPDIR /tmp --setenv LANG C.UTF-8
+ --setenv OMP_NUM_THREADS 6 --setenv OPENBLAS_NUM_THREADS 1 --setenv CUDA_VISIBLE_DEVICES 0
+ --setenv HF_HUB_OFFLINE 1 --setenv TRANSFORMERS_OFFLINE 1 --setenv LD_LIBRARY_PATH "$lib"
+ --ro-bind "$base/venv" "$base/venv" --ro-bind "$base/.local/share/uv/python" "$base/.local/share/uv/python"
+ --ro-bind "$base/bin/smoke.py" "$base/bin/smoke.py" --ro-bind "$base/bin/cases_v2.py" "$base/bin/cases_v2.py"
+ --ro-bind "$base/code/agrobot" "$base/code/agrobot")
+for device in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+    if [[ -c $device ]]; then cmd+=(--dev-bind "$device" "$device"); fi
+done
+if [[ $task == whisper ]]; then
+    for name in sample.wav sample.txt whisper-large-v3; do cmd+=(--ro-bind "$base/models/$name" "$base/models/$name"); done
+else
+    size=${task#compare}
+    model="$base/models/Qwen3-${size^^}-Q4_K_M.gguf"
+    [[ -s "$model" ]] && [[ -s "$base/models/${size^^}.json" ]] || exit 69
+    sha256sum --status -c infra/avx2.sha256
+    cmd+=(--ro-bind "$model" "$model")
+    for so in "$pkgs"/llama_cpp/lib/libggml-cpu.so*; do
+        [[ -f $so && ! -L $so ]] || continue
+        cmd+=(--ro-bind "$base/lib/avx2/libggml-cpu.so.1.0.0" "$so")
+    done
+fi
+cmd+=(--chdir "$base/code" --remount-ro / -- "$base/venv/bin/python" -I -B "$base/bin/smoke.py" "$task")
+timeout 600 "${cmd[@]}" 8>&- 2>"logs/$run-$task.err" | tee "reports/$run-$task.json"

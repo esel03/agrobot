@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /srv/agrobot
+exec /srv/agrobot/qa/bin/python -I -B /srv/agrobot/bin/worker.py
