@@ -9,10 +9,10 @@ from .delivery import _deadline, _integer, _interval, _window, resolve_timezone
 from .funnel import _CALLBACKS
 from .promises import build_promise
 from .resources import balances, bind, close_places, owns, release, reserve, set_limit
-from .scheduler import (_axes, _bounds, _needs_reconciliation, _review, admission_policy, promise_bounds,
+from .scheduler import (_axes, _bounds, _needs_reconciliation, admission_policy, promise_bounds,
                         pauses, recheck_promise, release_reservation, resource_facts,
                         resources_ready, review_dispatched, run_policy, dispatch_deadline, tick)
-from .storage import begin_write, connect
+from .storage import LocalStore, begin_write, handoff
 
 
 _ENDED = ('busy', 'no_answer', 'failed', 'rejected')
@@ -239,19 +239,19 @@ def _attempt_disputed(db, attempt_id):
 def _cancel_proven(db, job, data):
     if data.get('proven') is not True or _attempt_disputed(db, job['attempt_id']):
         return False
+    # Записанное намерение шлюза могло уйти даже без ответа. Компенсация
+    # возможна только в самом dispatch до вызова dial, не по флагу команды.
+    if db.execute('''SELECT 1 FROM dispatch_receipts JOIN attempt_events USING(event_id)
+                     WHERE attempt_id=? AND outcome='applied' ''', (job['attempt_id'],)).fetchone():
+        return False
     attempt = db.execute('SELECT line_id FROM attempts WHERE attempt_id=?', (job['attempt_id'],)).fetchone()
     if not attempt:
         return False
     key = job['run'], job['job_id']
-    reservation = db.execute('''SELECT reservation_id,claim_version FROM reservations
-                                WHERE run=? AND job_id=? AND released_at IS NULL''', key).fetchone()
     if 'line_id' in data and (not _id(data['line_id']) or data['line_id'] != attempt['line_id']):
         return False
-    if 'reservation_id' in data and (not reservation or data['reservation_id'] != reservation['reservation_id']):
-        return False
     if 'claim_version' in data:
-        return bool(reservation and type(data['claim_version']) is int
-                    and data['claim_version'] == reservation['claim_version'])
+        return type(data['claim_version']) is int
     # Линия уникальна в запуске. Старый формат без поколения однозначен только до первой отмены.
     return 'line_id' in data or not db.execute('''SELECT 1 FROM attempt_events WHERE run=?
         AND json_extract(request,'$.payload.job_id')=? AND kind='cancel_before_start'
@@ -327,6 +327,18 @@ def _command(db, row, kind, data, now):
     cid, state = job['contact_id'], job['state']
     item = db.execute('SELECT * FROM attempt_cards WHERE run=? AND contact_id=?', (run, cid)).fetchone()
     card = json.loads(item['card'])
+    if kind in ('release', 'cancel_before_start', 'admit', 'dispatch'):
+        current = db.execute('''SELECT s.reservation_id,s.claim_version,s.admission_version,
+                                       s.admission_version AS reservation_version,p.check_id
+                                FROM reservations s JOIN reservation_progress p USING(run,reservation_id,admission_version)
+                                WHERE run=? AND job_id=? AND released_at IS NULL''', (run, jid)).fetchone()
+        if not current or current['reservation_id'] != job['reservation_id']:
+            return 'blocked'
+        if current['check_id'] and kind in ('admit', 'dispatch'):
+            return 'blocked'
+        for key in ('reservation_id', 'claim_version', 'admission_version', 'reservation_version'):
+            if key in data and (type(data[key]) is not type(current[key]) or data[key] != current[key]):
+                return 'blocked'
     if kind == 'release':
         return release(db, row, job, data.get('reservation_id'), data.get('claim_version'), now)
     if kind == 'cancel_before_start':
@@ -411,52 +423,26 @@ def _retry_due(params, status, ended):
     return utc(_deadline(datetime.fromisoformat(ended), params[field], field))
 
 
-def _update_retry(db, job, params, due, now, scope):
-    # Только непосредственный преемник этой попытки, пока передача обратима.
-    retry = db.execute('''SELECT j.*,p.spent FROM attempt_jobs j JOIN attempt_runs r ON r.id=j.run
-                          JOIN active_plans p ON p.run_id=r.run_id AND p.contact_id=j.contact_id
-                            AND p.job_id=j.job_id AND p.plan_version=j.plan_version
-                          WHERE j.run=? AND j.contact_id=? AND j.plan_version=? AND j.basis='retry'
-                            AND j.state IN ('waiting','held','reserved','admitted')''',
-                       (job['run'], job['contact_id'], job['plan_version'] + 1)).fetchone()
-    if not retry:
-        return
-    key = retry['run'], retry['job_id']
-    if due > retry['due_at']:
-        db.execute('UPDATE attempt_jobs SET due_at=? WHERE run=? AND job_id=?', (due, *key))
-        retry = dict(retry, due_at=due)
-    limit = params.get('ends_at')
-    if not limit:
-        return 'retry'
-    if max(now, retry['due_at']) < limit:
-        contact = _contact(db, scope, retry['contact_id'])
-        forecast = admission_policy(db, retry, contact, params, retry['spent'],
-                                    datetime.fromisoformat(now), forecast=True)
-        if not forecast or forecast[1]['reason'] not in ('run_end', 'window', 'attempt_limit'):
-            return 'retry'
-    if retry['reservation_id'] is not None:
-        release_reservation(db, retry, now)
-    _review(db, retry, False)
-    db.execute('DELETE FROM scheduler_state WHERE run=? AND job_id=? AND plan_version=?',
-               (*key, retry['plan_version']))
-    return 'manager_review'
-
-
 def _finish(db, a, job, params, status, ended, now, scope):
     run, cid = a['run'], a['contact_id']
     db.execute("UPDATE attempt_jobs SET state='finished' WHERE attempt_id=?", (a['attempt_id'],))
-    plan = db.execute('SELECT * FROM active_plans WHERE contact_id=? AND run_id=? AND job_id=?',
-                      (cid, scope['run_id'], a['job_id'])).fetchone()
+    plan = db.execute('''SELECT * FROM active_plans WHERE contact_id=? AND run_id=? AND job_id=?
+                         AND plan_version=?''', (cid, scope['run_id'], a['job_id'], job['plan_version'])).fetchone()
     if not plan:
         return 'manager_review'
-    if (status in ('busy', 'no_answer') and plan['spent'] < params['attempt_limit']
+    if (status in ('busy', 'no_answer') and plan['spent'] < params['attempt_limit'] and not _attempt_disputed(db, a['attempt_id'])
             and not blocked(_contact(db, scope, cid))):
         due = _retry_due(params, status, ended)
         if not params.get('ends_at') or max(due, now) < params['ends_at']:
             jid = uuid4().hex
             _new_job(db, run, jid, cid, 'retry', due, plan['plan_version'] + 1)
             db.execute('UPDATE active_plans SET job_id=?,plan_version=plan_version+1 WHERE contact_id=?', (jid, cid))
-            return _update_retry(db, job, params, due, now, scope)
+            retry = db.execute('SELECT * FROM attempt_jobs WHERE run=? AND job_id=?', (run, jid)).fetchone()
+            forecast = admission_policy(db, retry, _contact(db, scope, cid), params, plan['spent'],
+                                        datetime.fromisoformat(now), forecast=True)
+            if forecast and forecast[1]['reason'] not in ('run_end', 'window', 'attempt_limit'):
+                return 'retry'
+            db.execute('DELETE FROM attempt_jobs WHERE run=? AND job_id=?', (run, jid))
     db.execute('DELETE FROM active_plans WHERE contact_id=?', (cid,))
     return 'manager_review'
 
@@ -503,35 +489,13 @@ def _check_terminal(db, a, status, at, seq):
         return 'duplicate'
 
 
-def _end_line(db, a, job, params, at, now, scope):
-    # Конец линии сам по себе не доказывает ни недозвон, ни окончание речи.
-    current = db.execute('''SELECT s.run,s.reservation_id,s.admission_version FROM reservations s
-        JOIN attempt_events e ON e.run=s.run AND e.event_id=?
-        WHERE s.job_id=? AND s.reservation_id=? AND s.released_at IS NULL
-          AND (e.attempt_id IS NULL OR (s.reservation_id=json_extract(e.request,'$.payload.reservation_id')
-            AND s.admission_version=json_extract(e.request,'$.payload.admission_version')))''',
-        (a['event_id'], job['job_id'], job['reservation_id'])).fetchone()
-    if not current and (a['status'] not in _ENDED or job['reservation_id'] is not None):
-        return 'reconcile'
-    # Номер конца хранится в журнале отдельно от последовательности набора.
-    db.execute('UPDATE attempts SET ended_at=? WHERE attempt_id=?', (at, a['attempt_id']))
-    if a['status'] in ('busy', 'no_answer'):
-        due = _retry_due(params, a['status'], at)
-        _update_retry(db, job, params, due, now, scope)
-    if current:
-        db.execute('''DELETE FROM resource_places WHERE run=? AND reservation_id=? AND admission_version=?
-                      AND resource_key IN (SELECT resource_key FROM resource_limits WHERE kind IN ('oats','did'))''',
-                   tuple(current))
-    return 'applied'
-
-
 def _transition(db, a, params, event, at, now):
     status, seq = event.get('status'), event.get('sequence')
     old, aid = a['status'], a['attempt_id']
     run, cid = a['run'], a['contact_id']
     if old == 'cancelled' or not a['dispatched_at'] or at < a['dispatched_at'] or at > now:
         return 'reconcile'
-    if status == 'progress':
+    if status in ('progress', 'requested', 'timeout', 'disconnected'):
         # Ключ и тело уже проверены. Сохраняем их и для обратного порядка доставки.
         return 'ignored'
     if status not in ('dial_started', 'ringing', 'line_ended', *_TERMINAL):
@@ -546,7 +510,16 @@ def _transition(db, a, params, event, at, now):
         if decision:
             return decision
         if status == 'line_ended':
-            return _end_line(db, a, job, params, at, now, event['scope'])
+            # Конец и исход доставляются в любом порядке. Не придумывать
+            # недозвон, не менять последовательность ещё не полученного исхода.
+            db.execute('UPDATE attempts SET ended_at=? WHERE attempt_id=?', (at, aid))
+            db.execute('''UPDATE recipients SET last_ended_at=? WHERE recipient_id=
+                          (SELECT recipient_id FROM campaign_contacts WHERE contact_id=?)
+                          AND (last_ended_at IS NULL OR last_ended_at<?)''', (at, cid, at))
+            if old in _ENDED and not cancelled:
+                action = _finish(db, a, job, params, old, at, now, event['scope'])
+                _axes(db, run, cid, old, action)
+            return 'applied'
     elif status == 'dial_started' and a['started_at']:
         return 'duplicate' if at == a['started_at'] else 'reconcile'
     elif status == old:
@@ -592,12 +565,8 @@ def _transition(db, a, params, event, at, now):
         db.execute('INSERT INTO attempt_calls VALUES (?,?,?,?,?)', (uuid4().hex, run, aid, cid, at))
         db.execute("UPDATE attempt_jobs SET state='connected' WHERE attempt_id=?", (aid,))
     elif status in _ENDED:
-        ended = a['ended_at'] or at
-        db.execute('UPDATE attempts SET ended_at=? WHERE attempt_id=?', (ended, aid))
-        if not _attempt_disputed(db, aid):
-            close_places(db, job, now)
-        if not cancelled:
-            action = _finish(db, a, job, params, status, ended, now, event['scope'])
+        if a['ended_at'] and not cancelled:
+            action = _finish(db, a, job, params, status, a['ended_at'], now, event['scope'])
     else:
         return 'reconcile'
     if job['basis'] in _CALLBACKS and db.execute("""SELECT 1 FROM attempt_cards
@@ -618,13 +587,10 @@ def _dispatch_event(db, run, job_id):
     return event and event[0]
 
 
-class AttemptStore:
+class AttemptStore(LocalStore):
     def __init__(self, path, clock):
-        self._db = connect(path)
+        super().__init__(path)
         self._clock = clock
-
-    def close(self):
-        self._db.close()
 
     def _run(self, scope):
         return self._db.execute('''SELECT * FROM attempt_runs WHERE owner_id=:owner_id
@@ -749,13 +715,15 @@ class AttemptStore:
         return receipt
 
     def on_call_event(self, actor, event):
+        from .completion import line_applied, line_generation
+
         scope = event.get('scope')
         if not _authorized(actor, scope):
             return forbidden()
         received = utc(self._clock())
         request = json.dumps(event, sort_keys=True, allow_nan=False)
         aid, line = event.get('attempt_id'), event.get('line_id')
-        with self._db as db:
+        with handoff, self._db as db:
             begin_write(db)
             row = self._run(scope)
             if not row or not _id(aid) or not _id(line):
@@ -803,6 +771,9 @@ class AttemptStore:
             prior = self._prior(row, key)
             if prior and prior['request'] == request:
                 return {k: prior[k] for k in ('event_id', 'version', 'outcome')}
+            generation = line_generation(db, row, a, event)
+            if not generation:
+                return forbidden()
             try:
                 at = utc(event.get('occurred_at'))
             except (ValueError, OverflowError):
@@ -812,7 +783,7 @@ class AttemptStore:
             if prior:
                 # Ключ принадлежит первому телу, даже если оно было отклонено.
                 key = None
-            if key is None or (seq is not None and not valid_seq):
+            if key is None or (seq is not None and not valid_seq) or (eid is not None and not _id(eid)):
                 outcome = 'reconcile'
             elif not at or (not unbound and line != a['line_id']):
                 outcome = 'reconcile'
@@ -824,14 +795,19 @@ class AttemptStore:
                 db.execute('UPDATE attempt_events SET line_id=? WHERE event_id=?', (line, unbound))
                 db.execute('UPDATE attempts SET line_id=? WHERE attempt_id=?', (line, aid))
             receipt = self._record(row, 'on_call_event', outcome, key, request, received, aid, line, at=at)
+            if outcome == 'applied':
+                line_applied(db, row, generation, received)
             late = (outcome == 'applied' and event['status'] == 'dial_started'
                     and a['dispatch_deadline'] and at >= a['dispatch_deadline'])
             if late:
                 db.execute('''UPDATE dispatch_receipts SET stop_requested=1 WHERE event_id IN
                               (SELECT event_id FROM attempt_events WHERE attempt_id=? AND line_id=?)''', (aid, line))
-        if outcome == 'applied' and event['status'] in (*_ENDED, 'line_ended'):
+        if outcome == 'applied' and event['status'] == 'line_ended':
             from .dispatch import retire_line
             retire_line(db, a['event_id'])
+        elif outcome == 'ignored' and event['status'] == 'disconnected':
+            from .dispatch import close_voice
+            close_voice(db, a['event_id'])
         elif late or unbound:
             from .dispatch import service_line
             service_line(db, aid)

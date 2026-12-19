@@ -256,6 +256,16 @@ def _needs_reconciliation(db, candidate, params, *, locked=False):
     return occupied.fetchone() is not None
 
 
+def _after_hangup(db, contact):
+    # Запрос о том же получателе из другой кампании не раскрывает чужую попытку.
+    return db.execute('''SELECT p.resolved,p.asr FROM reservations s
+        JOIN reservation_progress p USING(run,reservation_id,admission_version)
+        JOIN attempt_jobs j USING(run,job_id,reservation_id) JOIN attempts a USING(attempt_id)
+        WHERE j.contact_id=? AND s.claim_version=? AND s.released_at IS NULL
+          AND a.ended_at IS NOT NULL AND p.claim_returned_at IS NULL''',
+        (contact['holder'], contact['claim_version'])).fetchone()
+
+
 def run_priority(db, row, params, job, now, free, protection_minutes, current):
     """Ограничение выдачи внутри запуска. Ни номер, ни место здесь не занимаются."""
     slots = []
@@ -624,6 +634,9 @@ def tick(db, scope, job_id, delivery, settings, facts, now, *, reserving=False, 
                        (version, json.dumps(snapshot), *key))
             return dict(result, decision='hold', reason='not_ordinary_waiting')
         locked = contact['holder'] is not None and not contact['refusal_pending'] and not owns(db, job, contact)
+        after = _after_hangup(db, contact) if locked else None
+        if after:
+            locked = False  # Пауза или проверка финала не начинают новую отсрочку.
         run = db.execute('SELECT * FROM attempt_runs WHERE id=?', (job['run'],)).fetchone()
         active = not pauses(db, run) and card.get('activity') == 'active'
         if job['state'] == 'waiting' or final:
@@ -649,7 +662,8 @@ def tick(db, scope, job_id, delivery, settings, facts, now, *, reserving=False, 
             pending = scheduled = _time(state['next_check_at'])
             checked = None
         dial, limiter = timing['dial_not_before'], timing['limiter']
-        reconcile = contact['refusal_pending'] or _needs_reconciliation(db, job, params, locked=locked)
+        reconcile = (contact['refusal_pending'] or _needs_reconciliation(db, job, params, locked=locked)
+                     or after and (not after['resolved'] or after['asr'] not in ('received', 'no_speech', 'not_connected')))
         candidate = not held and active and capacity and not reconcile and dial == now
         new_conflict = not promised and locked and not pending and not expired and (checked is not None or candidate)
         next_id, next_origin = conflict, origin
@@ -682,6 +696,8 @@ def tick(db, scope, job_id, delivery, settings, facts, now, *, reserving=False, 
             decision, reason, limiter = 'hold', 'incompatible', 'compatible'
         elif dial > now:
             decision, reason = 'wait', limiter
+        elif after:
+            decision, reason, limiter = 'hold', 'release_pending', 'release_pending'
         elif promised and locked:
             decision, reason, dial = 'hold', 'contact_locked', None
             limiter = reason

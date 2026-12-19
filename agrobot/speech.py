@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from .audio_buffers import require_int
 from .audio_frames import SLIN16, decode_frame
@@ -104,6 +105,7 @@ class _Turn:
     invalidated_through: int = -1
     incoming: dict[object, dict] = field(default_factory=dict)
     pending: tuple[int, str] | None = None
+    pending_received_at: str | None = None
     flushed: bool = False
     tail_started: bool = False
     failed: bool = False
@@ -131,6 +133,7 @@ class SpeechSession:
         self._turn = None
         self._finals = {}
         self._latest_final = None
+        self._final_received_at = None
         self._started = {}
         self._failed_turns = set()
         self._tail = deque()
@@ -141,6 +144,11 @@ class SpeechSession:
         self._next_sequence = 0
         self.trace = deque(maxlen=512)
         self._offer_final = pipeline.claim_speech(session_id, self._freeze)
+
+    def bind_completion(self, db, actor, scope, *, reads=None):
+        """Attach this live recognizer to its answered call in the owning loop."""
+        from .voice_completion import VoiceCompletion
+        return VoiceCompletion(db, actor, scope, self, reads)
 
     def _emit(self, out, kind, now, **fields):
         event = dict(self._address, kind=kind, at_ms=now, **fields)
@@ -157,7 +165,7 @@ class SpeechSession:
         return all(data.get(k, v) == v for k, v in self._address.items())
 
     def read_current(self, final):
-        if self._ended or not self._local(final):
+        if self._ended or self._pipe.revoked.is_set() or not self._local(final):
             return False
         turn = final['turn_id']
         if turn in self._failed_turns:
@@ -213,8 +221,10 @@ class SpeechSession:
         self._check_input()
         while (frame := self._pipe.pop_rx()) is not None:
             self._tail.append(frame)
-        self.trace.append(dict(self._address, kind='input_closed', at_ms=now,
-                               last_sequence=self._tail[-1].sequence if self._tail else self._next_sequence - 1))
+        last = self._tail[-1].sequence if self._tail else self._next_sequence - 1
+        self.trace.append(dict(self._address, kind='input_closed', at_ms=now, last_sequence=last))
+        if self._pipe.completion is not None:
+            self._pipe.completion.freeze(now, last)
 
     async def event(self, kind, now_ms, **data):
         out = []
@@ -223,6 +233,7 @@ class SpeechSession:
         require_int(now_ms, 'now_ms', 0)
         if kind in ('partial', 'final'):
             data['kind'] = kind
+            data['_received_at'] = datetime.now(UTC).isoformat()
             t = self._turn
             turn_id = data.get('turn_id')
             if type(turn_id) is not str:
@@ -322,7 +333,8 @@ class SpeechSession:
             self._turn.pending = None
             self._failed_turns.add(self._turn.turn_id)
             self._pipe.discard_partial(self._turn.turn_id)
-            self._stt.reset_audio()
+            if reason != 'stt_cancelled':
+                self._stt.reset_audio()
         self._report_loss(now, out)
         if reason != 'input_loss':
             self._speech_event(out, 'review', now, reason=reason, **fields)
@@ -347,8 +359,11 @@ class SpeechSession:
                 return
             incoming_epoch = data.get('playback_epoch', epoch)
             if (kind == 'final' and type(incoming_epoch) is int
-                    and incoming_epoch in (capture_epoch, epoch) and original != text):
+                    and incoming_epoch in (capture_epoch, epoch) and original != text
+                    and type(rev) is int and rev >= 0 and type(text) is str and text.strip()):
                 self._failed_turns.add(turn_id)
+                if self._pipe.completion is not None:
+                    self._pipe.completion.final(turn_id, epoch, rev, text, data['_received_at'])
                 self._emit(out, 'review', now, turn_id=turn_id, playback_epoch=epoch,
                            reason='final_conflict', revision=rev)
             return
@@ -375,6 +390,8 @@ class SpeechSession:
         if rev < t.revision or (kind == 'partial' and rev == t.revision):
             return
         if kind == 'final':
+            if not t.pending:
+                t.pending_received_at = data['_received_at']
             t.pending = (rev, text)
             t.revision = rev
             return
@@ -417,11 +434,15 @@ class SpeechSession:
         self._speech_event(out, kind, now, revision=rev, text=text)
         if kind == 'final':
             self._latest_final = out[-1].copy()
+            self._final_received_at = t.pending_received_at
+            if self._pipe.completion is not None:
+                self._pipe.completion.final(turn_id, t.playback_epoch, rev, text, self._final_received_at)
 
     async def _infer(self, method, now, out, *args):
         t = self._turn
         try:
-            results = await self._pool.run_stt(method, *args)
+            results = await self._pool.run_stt(method, *args, workers=self._pipe.workers)
+            received = datetime.now(UTC).isoformat()
         except asyncio.CancelledError:
             # A cancelled executor job may still be mutating the recognizer.
             self._pipe.stop()
@@ -437,7 +458,7 @@ class SpeechSession:
             if not isinstance(result, dict):
                 self._fail('invalid_revision', now, out)
                 return
-            self._revision({'turn_id': t.turn_id, **result}, now, out)
+            self._revision({'turn_id': t.turn_id, **result, '_received_at': received}, now, out)
 
     async def _boundary(self, now, out):
         t = self._turn
@@ -459,7 +480,7 @@ class SpeechSession:
         self._next_sequence = frame.sequence + 1
         self._vad_idle.clear()
         try:
-            voiced = await self._pool.run_vad(self._vad.detect, frame.pcm)
+            voiced = await self._pool.run_vad(self._vad.detect, frame.pcm, workers=self._pipe.workers)
         except asyncio.CancelledError:
             self._timers.voice_activity(now)
             self._fail('vad_cancelled', now, out)
@@ -521,7 +542,7 @@ class SpeechSession:
             raise ValueError('invalid turn_id')
         out = []
         async with self._lock:
-            if self._ended or turn_id in self._finals or turn_id in self._failed_turns:
+            if self._ended or self._pipe.revoked.is_set() or turn_id in self._finals or turn_id in self._failed_turns:
                 return out
             t = self._turn
             if (t and not t.failed and t.turn_id not in self._finals
@@ -550,6 +571,10 @@ class SpeechSession:
 
     async def _close_input(self, now, out):
         await self._drain(now, out)
+        if self._pipe.completion is not None:
+            if self._turn and not self._turn.failed:
+                self._accept_finals(now, out)
+            self._pipe.completion.close_input()
         if self._loss:
             self._report_loss(now, out)
         elif self._turn:
@@ -558,6 +583,7 @@ class SpeechSession:
     async def finish(self, now_ms):
         require_int(now_ms, 'now_ms', 0)
         self._freeze(now_ms)
+        self._pipe.stop()
         out = []
         async with self._lock:
             if self._finished:
@@ -574,5 +600,5 @@ class SpeechSession:
             elif not t.speech:
                 self._speech_event(out, 'no_speech', now_ms)
             elif t.turn_id not in self._finals:
-                self._fail('missing_final', now_ms, out)
+                self._speech_event(out, 'awaiting_final', now_ms)
         return out

@@ -310,6 +310,8 @@ class DialogueSession:
             return self._active.target
 
     async def _run(self, work, name, fn, *args):
+        if self._closed or self._pipe.revoked.is_set() or work.stop.is_set():
+            raise asyncio.CancelledError
         loop = asyncio.get_running_loop()
         work.workers[name] = None
 
@@ -324,7 +326,7 @@ class DialogueSession:
             finally:
                 loop.call_soon_threadsafe(exited, self._clock())
 
-        return await self._pool.run(invoke)
+        return await self._pool.run(invoke, workers=self._pipe.workers)
 
     def _delivery(self, work, kind):
         event = QuestionEvent(kind, None, work.selection.question_id, *work.key)
@@ -341,7 +343,7 @@ class DialogueSession:
             self._delivery(self._sent, 'delivery_unknown')
             self._sent = None
         if self._checks is not None:
-            self._checks.close()
+            self._checks.close(publish_result=self._pipe.completion is None)
 
     def interrupted(self, trace, reason):
         work = next((w for w in (self._active, self._sent)
@@ -655,7 +657,7 @@ class DialogueSession:
         return dict(status='interpreted', scope=address, **result)
 
     async def propose(self, final, *, context, question, clarifications, resolved, references):
-        if not self._valid_final(final):
+        if self._closed or self._pipe.revoked.is_set() or not self._valid_final(final):
             return _reject('invalid_final')
         turn = final['turn_id']
         identity = final['revision'], final['text'], final['playback_epoch']

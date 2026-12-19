@@ -200,7 +200,8 @@ class OperationDialogue:
                 self._dialogue.withdraw_read(prompt, only_unstarted=True)
 
     def announce(self, actor, key, receipt, message, *, pending=None):
-        if not actor_matches(actor, self._origin) or key not in self._approved:
+        if (self._reads._closed or not actor_matches(actor, self._origin) or key not in self._approved
+                or not self.current_operation(key)):
             return
         op, final, data = self._approved[key]
         response = uuid4().hex

@@ -1,10 +1,12 @@
 """Последняя обратимая точка. Вход только из готового к передаче адаптера."""
 
+import asyncio
 import json
 from concurrent.futures import CancelledError, Future
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
+from uuid import uuid4
 
 from .attempts import AttemptStore, _admit, _authorized, mark_dispatched
 from .commands import _contact, _id, utc
@@ -18,6 +20,7 @@ from .telephony import AriAdapter
 
 # Маршрут обратного сигнала в одном процессе. Источник состояния — только БД.
 _adapters = {}
+_voices = {}
 _servicing = set()
 _DIAL_REPLY_SECONDS = 2
 _DID_ERROR = 'Выберите доступный номер'
@@ -46,9 +49,74 @@ def _database(db):
     return db.execute('PRAGMA database_list').fetchone()[2] or id(db)
 
 
+def register_voice(db, event_id, pipeline):
+    with handoff:
+        key = _database(db), event_id
+        if key in _voices:
+            raise ValueError('У линии уже есть владелец звука')
+        _voices[key] = asyncio.get_running_loop(), pipeline
+
+
+def unregister_voice(db, event_id, pipeline):
+    with handoff:
+        key = _database(db), event_id
+        if key in _voices and _voices[key][1] is pipeline:
+            del _voices[key]
+
+
 def retire_line(db, event_id):
     with handoff:
         _adapters.pop((_database(db), event_id), None)
+        close_voice(db, event_id)
+
+
+def close_voice(db, event_id):
+    with handoff:
+        _stop_voice((_database(db), event_id))
+
+
+def disconnect_voice(adapter):
+    with handoff:
+        for key in tuple(_voices):
+            if _adapters.get(key, (None,))[0] is adapter:
+                _stop_voice(key)
+
+
+def _stop_voice(key):
+    voice = _voices.pop(key, None)
+    if voice:
+        loop, pipeline = voice
+        pipeline.revoked.set()
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(pipeline.stop)
+
+
+def check_reservation(db, actor, event_id, aid, check_id):
+    """Проверка N-19. Ответ GET не подменяет факт старта или конца линии."""
+    from . import completion
+
+    with handoff:
+        key = _database(db), event_id
+        adapter = _adapters.get(key, (None,))[0]
+        if not isinstance(adapter, AriAdapter):
+            return
+        row = completion.current_dispatch(db, event_id, aid)
+        if not row or row['check_id'] != check_id:
+            return
+    try:
+        result = adapter.reconcile(aid)
+    except OSError:
+        result = None
+    status = 'unknown'
+    if (isinstance(result, dict) and result.get('attempt_id') == aid and result.get('line_id') == row['line_id']
+            and result.get('status') in ('answered', 'ringing') and row['started_at'] and not result.get('ended_at')):
+        status = 'active'
+    event = dict(completion._key(row), kind='reconciliation', check_id=check_id, event_id=uuid4().hex,
+                 occurred_at=utc(completion._now()), attempt_id=aid, line_id=row['line_id'],
+                 call_id=row['call_id'], status=status)
+    with handoff:
+        if _adapters.get(key, (None,))[0] is adapter:
+            completion.apply(db, actor, event)
 
 
 def service_line(db, aid, *, event_id=None):
@@ -112,6 +180,9 @@ def _service_action(db, aid, key, action):
             pass  # Неизвестный исход не подтверждаем и не повторяем в этом проходе.
         else:
             with handoff, db:
+                begin_write(db)
+                if _adapters.get(key, (None,))[0] is not adapter or not _active_line(db, aid, key):
+                    return
                 if action == 'stop':
                     db.execute('UPDATE dispatch_receipts SET stopped=1 WHERE event_id=?', (key[1],))
                 else:
@@ -212,6 +283,10 @@ class DispatchStore(AttemptStore):
         for eid, aid in restored:
             service_line(self._db, aid, event_id=eid)
             if isinstance(adapter, AriAdapter):
+                from .completion import current_dispatch
+                row = current_dispatch(self._db, eid, aid)
+                if row and row['check_id']:
+                    check_reservation(self._db, row, eid, aid, row['check_id'])
                 adapter.watch(aid)
 
     def dispatch(self, actor, command):
@@ -409,23 +484,26 @@ class DispatchStore(AttemptStore):
 
     @staticmethod
     def _ack(db, receipt, reply):
+        from .completion import _consistent, _key, current_dispatch
+
         if not isinstance(reply, dict) or not _id(reply.get('line_id')):
             return
         line = reply['line_id']
         result = 'accepted' if reply.get('result') == 'accepted' else 'unknown'
-        with db:
+        with handoff, db:
             begin_write(db)
-            if result == 'accepted':
-                db.execute('''UPDATE attempts SET dispatch_result='accepted'
-                    WHERE attempt_id=? AND line_id=? AND status<>'cancelled' AND ended_at IS NULL
-                    AND EXISTS (SELECT 1 FROM ari_bindings WHERE event_id=? AND channel_id=?)''',
-                    (receipt['attempt_id'], line, receipt['event_id'], line))
+            row = current_dispatch(db, receipt['event_id'], receipt['attempt_id'])
+            if not row or not _consistent(reply, dict(_key(row), attempt_id=row['attempt_id'],
+                                                     reservation_version=row['admission_version'])):
+                return
+            if row['line_id'] is not None:
+                if line == row['line_id'] and result == 'accepted':
+                    db.execute("UPDATE attempts SET dispatch_result='accepted' WHERE attempt_id=? AND line_id=?",
+                               (row['attempt_id'], line))
+                return
             changed = db.execute('''UPDATE attempt_events AS e SET line_id=? WHERE event_id=? AND line_id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM attempt_events WHERE run=e.run AND kind='dispatch'
-                                AND outcome='applied' AND line_id=?)
-                AND EXISTS (SELECT 1 FROM reservations s WHERE s.run=e.run AND s.released_at IS NULL
-                    AND s.reservation_id=json_extract(e.request,'$.payload.reservation_id')
-                    AND s.admission_version=json_extract(e.request,'$.payload.admission_version'))''',
+                                AND outcome='applied' AND line_id=?)''',
                 (line, receipt['event_id'], line))
             if changed.rowcount:
                 db.execute('UPDATE attempts SET line_id=?,dispatch_result=? WHERE attempt_id=?',

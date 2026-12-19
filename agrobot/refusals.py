@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from .attempts import _authorized, _id
 from .commands import cancel_plans, forbidden, utc
-from .storage import begin_write, connect
+from .storage import LocalStore, begin_write
 
 
 def _cancel(db, source, reason, now):
@@ -56,13 +56,10 @@ def _record(db, source, event, request, now, occurred):
     return receipt
 
 
-class RefusalStore:
+class RefusalStore(LocalStore):
     def __init__(self, path, clock):
-        self._db = connect(path)
+        super().__init__(path)
         self._clock = clock
-
-    def close(self):
-        self._db.close()
 
     def list_refusals(self, actor, scope):
         if not _authorized(actor, scope):

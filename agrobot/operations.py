@@ -12,7 +12,7 @@ from .operation_input import (SCOPE, active_card, actor_matches, check_payload, 
                               origin, require, snapshot, text, tool_for)
 from .publication import current_view
 from .schema import validate_card
-from .storage import begin_write, connect
+from .storage import LocalStore, begin_write
 from .tools import authorize_tool, available_tools
 
 
@@ -73,13 +73,7 @@ def alternatives(data, rows, tid):
     return list(choices.values())
 
 
-class OperationStore:
-    def __init__(self, path):
-        self._db = connect(path)
-
-    def close(self):
-        self._db.close()
-
+class OperationStore(LocalStore):
     def _load(self, actor, key):
         if not text(key):
             return None

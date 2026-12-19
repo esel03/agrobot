@@ -406,6 +406,22 @@ _MIGRATIONS = (
             event_id TEXT PRIMARY KEY REFERENCES operation_events(event_id),
             tool_call_id TEXT NOT NULL REFERENCES operation_calls, body TEXT NOT NULL)''',
     ),
+    (
+        '''CREATE TABLE IF NOT EXISTS reservation_progress (
+            run INTEGER NOT NULL, reservation_id TEXT NOT NULL, admission_version INTEGER NOT NULL,
+            last_activity_at TEXT, check_id TEXT UNIQUE, check_reason TEXT,
+            media_session_id TEXT, stop_status TEXT, voice_drained_at TEXT, claim_returned_at TEXT,
+            input_closed TEXT, partial_revision INTEGER, final TEXT, asr TEXT, asr_due_at TEXT,
+            packet TEXT, queued_at TEXT, background TEXT, decision_id TEXT, resolved INTEGER,
+            PRIMARY KEY(run,reservation_id,admission_version),
+            FOREIGN KEY(run,reservation_id,admission_version) REFERENCES reservations)''',
+        '''INSERT OR IGNORE INTO reservation_progress(run,reservation_id,admission_version)
+           SELECT run,reservation_id,admission_version FROM reservations WHERE released_at IS NULL''',
+        '''CREATE UNIQUE INDEX IF NOT EXISTS completion_worker ON reservation_progress(background)
+           WHERE background='running' ''',
+        '''CREATE INDEX IF NOT EXISTS completion_queue ON reservation_progress(run,queued_at)
+           WHERE background='queued' ''',
+    ),
 )
 
 
@@ -441,3 +457,15 @@ def connect(path):
 
 def migrate(path):
     connect(path).close()
+
+
+class LocalStore:
+    """Владеет открытым по пути соединением или работает на соединении координатора."""
+
+    def __init__(self, path):
+        self._owned = not isinstance(path, sqlite3.Connection)
+        self._db = connect(path) if self._owned else path
+
+    def close(self):
+        if self._owned:
+            self._db.close()

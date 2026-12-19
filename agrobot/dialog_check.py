@@ -391,7 +391,7 @@ class DialogCheckSession:
             self._clarifications[a.turn_id] = deepcopy(entry)
             updates['clarifications'] = rows
 
-    def close(self):
+    def close(self, *, publish_result=True):
         if self._closed:
             return
         self._closed = True
@@ -409,6 +409,9 @@ class DialogCheckSession:
         for job in sent:
             if job.valid_source(view['facts_state']):
                 self._late[job.key] = job.request, job.options
+        # Bound calls have one durable attempt_finished, with operations at hangup.
+        if not publish_result:
+            return
         result = fact_result(view['facts_state'], schema=view['schema'], funnel=view['funnel'], context=view['context'])
         self._publish(dict(self._scope, kind='post_call', result=result, consent=deepcopy(view.get('consent')),
                            operations=deepcopy(view['operations']), plan_version=view['plan_version']))

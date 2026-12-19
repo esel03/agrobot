@@ -54,6 +54,8 @@ class ReadSession:
         self._secrets = set()
         self._interpreting = {}
         self.actions = OperationDialogue(self, operations, actor, scope) if operations is not None else None
+        if self.actions is not None:
+            speech.bind_completion(operations._db, actor, scope, reads=self)
 
     def _state(self, op, *, accept=False):
         if self._closed or op.stopped:

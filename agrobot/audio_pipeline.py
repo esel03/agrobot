@@ -25,16 +25,16 @@ class InferencePool:
         self._jobs = set()
         self._closed = False
 
-    async def run(self, fn, *args):
-        return await self._submit(self._executor, self._jobs, fn, args)
+    async def run(self, fn, *args, workers=None):
+        return await self._submit(self._executor, self._jobs, fn, args, workers)
 
-    async def run_vad(self, fn, *args):
-        return await self._submit(self._vad_executor, self._vad_jobs, fn, args)
+    async def run_vad(self, fn, *args, workers=None):
+        return await self._submit(self._vad_executor, self._vad_jobs, fn, args, workers)
 
-    async def run_stt(self, fn, *args):
-        return await self._submit(self._stt_executor, self._stt_jobs, fn, args)
+    async def run_stt(self, fn, *args, workers=None):
+        return await self._submit(self._stt_executor, self._stt_jobs, fn, args, workers)
 
-    async def _submit(self, executor, jobs, fn, args):
+    async def _submit(self, executor, jobs, fn, args, workers):
         if self._closed:
             raise RuntimeError('Inference pool closed')
         if len(jobs) >= self._limit:
@@ -49,6 +49,9 @@ class InferencePool:
         job = asyncio.get_running_loop().run_in_executor(executor, invoke)
         jobs.add(job)
         job.add_done_callback(jobs.discard)
+        if workers is not None:
+            workers.add(job)
+            job.add_done_callback(workers.discard)
         try:
             return await asyncio.shield(job)
         except asyncio.CancelledError:
@@ -121,6 +124,9 @@ class AudioPipeline:
         self._buffers = AudioBuffers(max_frames, max_audio_ms, stall_ms)
         self._media = media
         self.pool = pool
+        self.workers = set()
+        self.revoked = Event()
+        self.completion = None
         self._clock = clock_ms
         self._sleep = sleep_ms
         self._max_messages = max_messages
@@ -168,15 +174,18 @@ class AudioPipeline:
             self._reader = asyncio.create_task(self._read())
 
     def _running(self):
-        return self._reader is not None and self._cleanup is None
+        return self._reader is not None and self._cleanup is None and not self.revoked.is_set()
 
     def stop(self):
         """Revoke input and output immediately; close() also joins cleanup."""
         if self._cleanup is not None:
             return
+        self.revoked.set()
         self._active = False
         self._output_key = None
         self._released('closed')
+        if self._speech_close is not None:
+            self._speech_close(self._clock())
         if self._dialogue is not None:
             self._dialogue.closed()
         if self._sending_since is not None:
@@ -186,8 +195,6 @@ class AudioPipeline:
             now = self._clock()
             self._record_queue_stall('rx', now)
             self._record_queue_stall('tx', now)
-            if self._speech_close is not None:
-                self._speech_close(now)
         self._buffers.clear('rx')
         self._buffers.clear('tx')
         if self._speech_close is None:
@@ -218,6 +225,12 @@ class AudioPipeline:
         if asyncio.current_task() in (self._reader, self._sender, self._flush):
             return
         await asyncio.shield(self._cleanup)
+
+    async def wait_drained(self):
+        """After draining the RX tail, join only this call's actual executor jobs."""
+        await self.close()
+        while self.workers:
+            await asyncio.wait(tuple(self.workers))
 
     async def _read(self):
         sequence = 0

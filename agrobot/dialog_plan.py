@@ -158,6 +158,8 @@ def _prepare(gate, policy, client, scope, snapshot, revision):
 def _current(db, scope, job_id, reservation_id, claim_version, admission_version, snapshot):
     job = db.execute('''SELECT j.*,s.snapshot,r.settings,c.body FROM attempt_runs r
         JOIN attempt_jobs j ON j.run=r.id JOIN reservations s USING(run,job_id,reservation_id)
+        JOIN reservation_progress g ON g.run=s.run AND g.reservation_id=s.reservation_id
+            AND g.admission_version=s.admission_version AND g.check_id IS NULL
         JOIN scheduler_state a ON a.run=j.run AND a.job_id=j.job_id AND a.plan_version=j.plan_version
             AND a.decision='ready'
         JOIN active_plans p ON p.run_id=r.run_id AND p.contact_id=j.contact_id

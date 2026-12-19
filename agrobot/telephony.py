@@ -27,6 +27,7 @@ from .commands import _id, forbidden, utc
 from .media import ExternalMediaChannel, MediaControl
 from .phones import normalize_phone
 from .sip_stand import external_media_params, validate_stand
+from .storage import begin_write, handoff
 
 
 _LIMIT = 1024 * 1024
@@ -307,7 +308,7 @@ class AriAdapter:
             return None
         with closing(sqlite3.connect(self._path)) as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute('''SELECT a.attempt_id,a.line_id,a.status,a.ended_at,
+            rows = db.execute('''SELECT a.attempt_id,a.line_id,a.status,a.ended_at,b.event_id,
                     coalesce((SELECT p.received_at FROM attempt_events p WHERE p.attempt_id=a.attempt_id
                         AND p.line_id=a.line_id AND p.kind='on_call_event' AND p.outcome='applied'
                         ORDER BY p.rowid DESC LIMIT 1),a.dispatched_at) AS progress_at,
@@ -404,6 +405,23 @@ class AriAdapter:
 
     reconcile = status
 
+    def _stop_status(self, binding, *, requested=False):
+        from .completion import current_dispatch
+
+        with closing(sqlite3.connect(self._path, timeout=self._stop_seconds)) as db, handoff, db:
+            db.row_factory = sqlite3.Row
+            begin_write(db)
+            row = current_dispatch(db, binding['event_id'], binding['attempt_id'])
+            if not row or row['line_id'] != binding['line_id']:
+                raise OSError('Изменилась привязка линии')
+            if not requested and row['stop_status'] is not None:
+                return row['stop_status']
+            # Не повторять DELETE после таймаута или рестарта. Даже успешный
+            # ответ не является подтверждением конца линии.
+            db.execute('''UPDATE reservation_progress SET stop_status=:result WHERE run=:run
+                          AND reservation_id=:reservation_id AND admission_version=:admission_version''',
+                       dict(row, result='requested' if requested else 'unknown'))
+
     def hangup(self, line_id):
         deadline = monotonic() + self._stop_seconds
         row = self._binding(line=line_id)
@@ -412,8 +430,17 @@ class AriAdapter:
         if row['ended_at']:
             return dict(line_id=line_id, result='ended')
         try:
-            self._request('DELETE', '/channels/' + line_id, deadline)
-        except _IO as error:
+            prior = self._stop_status(row)
+            if prior == 'unknown':
+                raise OSError('Исход прежнего отбоя неизвестен')
+            if prior is None:
+                self._request('DELETE', '/channels/' + line_id, deadline)
+                self._stop_status(row, requested=True)
+        except (*_IO, sqlite3.Error) as error:
+            # ChannelDestroyed мог быть зафиксирован до ответа на DELETE.
+            ended = self._binding(aid=row['attempt_id'], line=line_id)
+            if ended and ended['event_id'] == row['event_id'] and ended['ended_at']:
+                return dict(line_id=line_id, result='ended')
             raise OSError('Отбой не подтверждён') from error
         return dict(line_id=line_id, result='requested')
 
@@ -485,7 +512,9 @@ class AriAdapter:
         target = f"{row['phone_e164']}@{self._trunk}"
         if 'dialstring' in frame and frame['dialstring'] not in (target, 'PJSIP/' + target):
             event['status'] = 'unknown'
-        for key in ('event_id', 'sequence', 'to', 'callerId'):
+        for key in ('event_id', 'sequence', 'to', 'callerId', 'owner_id', 'campaign_id', 'run_id',
+                    'job_id', 'contact_id', 'call_id', 'reservation_id', 'reservation_version',
+                    'admission_version', 'claim_version', 'plan_version', 'snapshot_id'):
             if key in frame:
                 event[key] = frame[key]
         self._persist(event, row)
@@ -537,6 +566,8 @@ class AriAdapter:
                     self._ws = None
             # Не ждать записи в журнал и не синтезировать ChannelDestroyed.
             try:
+                from .dispatch import disconnect_voice
+                disconnect_voice(self)
                 if self._reader is current_thread() and self._close_audio:
                     self._close_audio(self.profile_id)
             finally:

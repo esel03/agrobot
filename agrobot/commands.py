@@ -236,7 +236,7 @@ def _transition(db, row, cmd, now, hold):
         state = dict(scope=cmd['scope'], claim_version=row['claim_version'] + 1,
                      claimed_at=at, banned=False, human_ends=state.get('human_ends', {}),
                      ended_at=state.get('ended_at'))
-        for key in ('manager_id', 'job_id', 'reservation_id', 'attempt_id'):
+        for key in ('manager_id', 'run_id', 'job_id', 'reservation_id', 'reservation_version', 'attempt_id'):
             state[key] = data.get(key)
     else:
         fence = data.get('claim_version')
@@ -244,6 +244,11 @@ def _transition(db, row, cmd, now, hold):
             return 'stale', None
         if state.get('claim_version') != fence:
             return 'stale', None
+        # У захвата может ещё не быть попытки. Уже известную принадлежность
+        # нельзя заменить в release, даже с верным счётчиком получателя.
+        for key in ('manager_id', 'run_id', 'job_id', 'reservation_id', 'reservation_version', 'attempt_id'):
+            if state.get(key) is not None and data.get(key) != state[key]:
+                return 'stale', None
         claimed_at = utc(state['claimed_at'])
         if at < claimed_at:
             raise ValueError('Освобождение раньше захвата')

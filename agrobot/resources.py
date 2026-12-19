@@ -259,6 +259,8 @@ def reserve(db, run, job, reservation_id, now, updates=None):
         advance_queue(db, result['queue'])
     db.execute('''INSERT INTO reservations(run,job_id,reservation_id,claim_version,admission_version,snapshot,reserved_at)
                   VALUES (?,?,?,?,?,?,?)''', (rid, jid, reservation_id, claim, run['version']+1, json.dumps(snapshot), utc(now)))
+    db.execute('INSERT INTO reservation_progress(run,reservation_id,admission_version) VALUES (?,?,?)',
+               (rid, reservation_id, run['version']+1))
     db.executemany('INSERT INTO resource_places VALUES (?,?,?,?)',
                    ((r['resource_key'], rid, reservation_id, run['version']+1) for r in rows))
     db.execute("UPDATE attempt_jobs SET state='reserved',reservation_id=? WHERE run=? AND job_id=?",
@@ -267,7 +269,42 @@ def reserve(db, run, job, reservation_id, now, updates=None):
     return 'applied'
 
 
+def return_places(db, generation, *, ended, drained):
+    """После передачи независимы канал, вычисления и общие места. Не трогаем holder."""
+    db.execute('''DELETE FROM resource_places
+                  WHERE run=:run AND reservation_id=:reservation_id AND admission_version=:admission_version
+                    AND resource_key IN (SELECT resource_key FROM resource_limits WHERE
+                        (:ended AND kind IN ('oats','did')) OR (:drained AND kind='compute')
+                        OR (:ended AND :drained))''', dict(generation, ended=ended, drained=drained))
+
+
+def return_claim(db, generation, now):
+    """Снятие подтверждённого захвата не откатывает job и не стирает историю номера."""
+    if generation['claim_version'] is not None:
+        released = db.execute('''UPDATE recipients SET holder=NULL,claim_version=claim_version+1
+            WHERE recipient_id=:recipient_id AND holder=:contact_id AND claim_version=:claim_version
+              AND EXISTS (SELECT 1 FROM reservations WHERE run=:run AND job_id=:job_id
+                AND reservation_id=:reservation_id AND admission_version=:admission_version
+                AND claim_version=:claim_version AND released_at IS NULL)''', generation)
+        if not released.rowcount:
+            return False
+    generation['claim_returned_at'] = now
+    return True
+
+
+def finish_reservation(db, generation, now):
+    key = dict(generation, now=now)
+    done = db.execute('''UPDATE reservations SET released_at=:now
+        WHERE run=:run AND job_id=:job_id AND reservation_id=:reservation_id
+          AND admission_version=:admission_version AND claim_version IS :claim_version
+          AND released_at IS NULL''', key)
+    if done.rowcount:
+        db.execute('''UPDATE attempt_jobs SET reservation_id=NULL
+            WHERE run=:run AND job_id=:job_id AND reservation_id=:reservation_id''', key)
+
+
 def close_places(db, job, now):
+    """Компенсация до передачи или при доказанной отмене, не завершение звонка."""
     key = job['run'], job['job_id']
     current = db.execute('SELECT * FROM reservations WHERE run=? AND job_id=? AND released_at IS NULL', key).fetchone()
     if not current:
@@ -275,8 +312,7 @@ def close_places(db, job, now):
     if current['claim_version'] is not None:
         db.execute('UPDATE recipients SET holder=NULL,claim_version=claim_version+1 WHERE holder=? AND claim_version=?',
                    (job['contact_id'], current['claim_version']))
-    db.execute('UPDATE reservations SET released_at=? WHERE run=? AND job_id=? AND released_at IS NULL', (utc(now), *key))
-    db.execute('UPDATE attempt_jobs SET reservation_id=NULL WHERE run=? AND job_id=?', key)
+    finish_reservation(db, current, utc(now))
 
 
 def release(db, run, job, reservation_id, claim_version, now):
