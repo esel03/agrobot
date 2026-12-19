@@ -53,7 +53,7 @@ class Outbound(unittest.TestCase):
         for purpose in PURPOSES:
             for change in (dict(audio=b'pcm'), dict(transcript='весь разговор'), dict(item_id='P2'),
                            dict(lot='ИНН 0000000000'), dict(lot='C1/K1'), dict(revision=True),
-                           dict(revision=-1), dict(fragment=''), dict(fragment='Пример Клиента +12025550175'),
+                           dict(revision=-1), dict(fragment=''), dict(fragment='Пример Клиента +79990000000'),
                            dict(fragment='ИНН 12345', lot='67890'), dict(fragment='р/с 00000000000000000000'),
                            dict(fragment='Поставщик: привет\nРобот: привет')):
                 with self.subTest(purpose=purpose, change=change):

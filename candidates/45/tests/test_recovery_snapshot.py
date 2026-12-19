@@ -20,9 +20,9 @@ class RecoverySnapshotTests(unittest.TestCase):
         self.S = Snapshot
         self.F = Finding
         self.compare = compare_snapshots
-        self.p = Plan('a', '+12025550163', 'c1', 'k', 'j1', 7)
+        self.p = Plan('a', '+70000000001', 'c1', 'k', 'j1', 7)
         self.c = Claim('a', self.p.phone, 'c1', 'j1', 7, 'confirmed')
-        self.other = '+12025550165'
+        self.other = '+70000000002'
         self.ban = frozenset({('a', self.p.phone)})
 
     def snap(self, *rows, bans=frozenset()):

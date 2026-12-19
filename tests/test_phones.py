@@ -13,20 +13,20 @@ class PhoneTests(unittest.TestCase):
             ('+12025550123', '+12025550123'),
             ('  +1 (202) 555-01-23 ', '+12025550123'),
             ('+44 (20) 7946-0123', '+442079460123'),
-            ('+44 20 7946-0175', '+442079460175'),
+            ('+358 40 123-4567', '+358401234567'),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(self.normalize(raw), expected)
 
     def test_limit_counts_digits_not_separators(self):
-        self.assertEqual(self.normalize('+49 ' + ' '.join(('1' * 5, '1' * 5, '1' * 3))), '+49' + '1' * 13)
+        self.assertEqual(self.normalize('+49 12345 67890-123'), '+491234567890123')
         with self.assertRaises(ValueError):
-            self.normalize('+49' + '1' * 14)
+            self.normalize('+4912345678901234')
 
     def test_international_digits_preserved(self):
         for raw, expected in (
             ('+44 20 7946 0123', '+442079460123'),
-            ('+49 ' + ' '.join(('1' * 5, '1' * 5, '1' * 3)), '+49' + '1' * 13),
+            ('+49 12345 67890 123', '+491234567890123'),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(self.normalize(raw), expected)
@@ -39,7 +39,7 @@ class PhoneTests(unittest.TestCase):
 
     def test_no_guessing_or_silent_character_removal(self):
         for raw in ('', '   ', '+', '+1', '2025550123', '12025550123',
-                    '1 (202) 555-01-75', '+0123456789', '+999000000000',
+                    '8 (999) 123-45-67', '+0123456789', '+999123456789',
                     '++12025550123', '+1202A5550123', '+12025550123#4',
                     '+١٢٠٢٥٥٥٠١٢٣'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):

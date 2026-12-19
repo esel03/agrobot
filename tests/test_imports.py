@@ -92,7 +92,7 @@ class ImportTests(unittest.TestCase):
     def test_csv_preview_normalizes_and_commit_replays_after_restart(self):
         text = (HEADER + f'Europe/Moscow,{RAW},"  Сад, ""Юг""  "\n'
                 f'Europe/Moscow,{PHONE},"Сад, ""Юг"""\n'
-                'UTC,+999000000000,Ошибка\n'
+                'UTC,+999123456789,Ошибка\n'
                 f'Mars/Station,+1 202 555 0125,Ошибка\nUTC,{SECOND},Луг')
         with self.store() as s:
             p = s.preview_import(A, 'csv', text, MAP.copy(), schema())

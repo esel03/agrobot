@@ -301,7 +301,7 @@ class DialogTests(unittest.TestCase):
                 elif cause == 'both':
                     p.update(mode='LOCAL_ONLY', permissions={})
                 elif cause != 'filter_error':
-                    marker = dict(phone='+1 202 555-01-75', audio='data:audio/wav;base64,UklGRg==',
+                    marker = dict(phone='+7 999 000-00-01', audio='data:audio/wav;base64,UklGRg==',
                                   enterprise='ИНН 0000000000', bank='р/с 00000000000000000000',
                                   transcript='полный транскрипт: клиент: да; оператор: спасибо')[cause]
                     if cause == 'transcript':

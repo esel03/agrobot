@@ -81,7 +81,7 @@ class StandTests(unittest.TestCase):
         cases = dict(sip_bind=hosts, rtp_bind=hosts, ari_bind=hosts,
                      media_url=('ws://8.8.8.8/media', 'ws://0.0.0.0/media',
                                 'ws://127.0.0.1@8.8.8.8/media', 'ws://[::]/media'),
-                     extension=('+12025550175',), external_route=(True,), format=('ulaw', 'L16'))
+                     extension=('+79990000001',), external_route=(True,), format=('ulaw', 'L16'))
         with patch('socket.socket.connect', side_effect=AssertionError('unexpected I/O')) as connect:
             for field, variants in cases.items():
                 for value in variants:

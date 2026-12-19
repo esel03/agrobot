@@ -51,8 +51,8 @@ class RegistryTests(unittest.TestCase):
 
     def test_invalid_input_leaves_no_rows(self):
         with closing(self.registry(self.path)) as reg:
-            for raw in ('', '   ', '2025550123', '+1202x5550123', '+999000000000',
-                        '+49' + '1' * 14):
+            for raw in ('', '   ', '2025550123', '+1202x5550123', '+999123456789',
+                        '+4912345678901234'):
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
                     reg.attach('A', 'C1', raw)
         for table in ('recipients', 'campaign_contacts'):
