@@ -9,7 +9,7 @@ import wave
 
 import numpy as np
 from voice12_pack import RATE, FRAMES, MARK, bounds, encode, piper_tts
-from voice12_measure import measure
+from voice12_measure import adjudicate, measure
 
 
 def samples(extra=False):
@@ -143,17 +143,9 @@ def run(options):
 
 def compare(options):
     known = {r['id']:r for r in rows(options.manifest)}
-    judgments = json.loads(options.verdict.read_text()) if options.verdict else {}
     lines=[json.loads(line) for line in options.journal.read_text().splitlines()]
-    if set(judgments)-{s['attempt'] for s in lines}:
-        raise ValueError('Оценка относится к другому запуску')
     reports=[]
-    for shot in lines:
-        if shot['attempt'] in judgments:
-            opinion=judgments[shot['attempt']]
-            if type(opinion) is not bool or shot['quality_ok'] is False and opinion:
-                raise ValueError('Нельзя восстановить отсутствующий ответ по оценке')
-            shot['quality_ok']=opinion
+    for shot in adjudicate(lines,options.verdict):
         ref=known[shot['id']]
         reports.append(measure(shot,ref))
     return dict(purpose='Только диагностика, не расчёт целевого p95',trials=reports)

@@ -157,6 +157,14 @@ def measure(trace, ref):
         source = 'unknown'
     end = ts('physical_end')
     final = ts('final')
+    # Внутри числа с паузой детектор может начать проверку, которую
+    # следующая порция речи отменит до публикации единственного final.
+    checkpoints = [r['t_ns'] for r in events['detector'] if final is None or r['t_ns']<=final]
+    detected = checkpoints[-1] if checkpoints else None
+    checks = [r['t_ns'] for r in events['asr_start'] if (final is None or r['t_ns']<=final)
+              and (detected is None or r['t_ns']>=detected)]
+    false_end = (bool(events['false_end']) or len(events['final'])>1 or
+                 end is not None and (detected is not None and detected<end or final is not None and final<end))
     recv = ts('heard') if trace['receiver'] else None
     sent = ts('first_sent')
     audible, internal = _delay(recv, end), _delay(sent, final)
@@ -178,7 +186,7 @@ def measure(trace, ref):
                     and c.get('reason')=='changed' and r['t_ns']<c['t_ns']<q0
                     for c in events['candidate_discarded']) for r in prior_runs)
     timing = (ref['mode'] == 'free' and ref['response'] and not events['word_loss']
-              and not events['unserved'] and not events['false_end']
+              and not events['unserved'] and not false_end
               and source == 'semantic_audio' and recv is not None and not unstable
               and prior_revoked and len(events['first_sent']) == len(events['playback_done'])
               == len(events['authorized']) == len(events['final']) == 1
@@ -203,11 +211,12 @@ def measure(trace, ref):
                 g2_candidate_timing=bool(timing), g2_timing=bool(timing and not prior_runs),
                 g2=bool(timing and not prior_runs and trace['quality_ok'] is True), audible_ms=audible, internal_ms=internal,
                 qwen_ms=_delay(ts('qwen_end'),ts('qwen_start')), piper_ms=_delay(ts('piper_end'),ts('piper_start')),
-                detection_ms=_delay(ts('detector'),end), asr_ms=_delay(final,ts('asr_start')),
+                detection_ms=_delay(detected,end), asr_ms=_delay(final,checks[-1] if checks else None),
+                superseded_boundaries=max(0,len(checkpoints)-1),
                 queue_ms=_delay(ts('queue_end'),ts('queue_start')), check_ms=_delay(ts('authorized'),final),
                 delivery_ms=_delay(recv,sent), residual_ms=_delay(ts('last_heard'),ts('resumed')),
                 cancelled=sum(len(events[k]) for k in ('cancel','revoke')), reasons=dict(reasons),
-                false_end=bool(events['false_end']) or ts('detector') is not None and end is not None and ts('detector')<end,
+                false_end=bool(false_end),
                 word_loss=bool(events['word_loss']), barge_in=bool(events['barge_in']),
                 preempted=audible is not None and audible < 0,
                 unserved=bool(events['unserved']) or (ref['response'] and trace['receiver'] and recv is None),
@@ -238,6 +247,7 @@ def group(rows, meta):
                 sources={k:sum(r['source']==k for r in expected) for k in (*SOURCES,'unknown')},
                 reasons=dict(sum((Counter(r['reasons']) for r in rows),Counter())),
                 costs={k:dict(n=len(v),value=max(v) if k.endswith('_peak_mib') else sum(v)) for k,v in costs.items() if v},
+                superseded_boundaries=sum(r['superseded_boundaries'] for r in rows),
                 g2_candidate_timing_count=sum(r['g2_candidate_timing'] for r in valid),
                 g2_timing_count=sum(r['g2_timing'] for r in valid),g2=times,g2_fraction=round(len(strict)/n,5),g2_target=(
                     'не доказана' if not confidence else 'выполнена'
@@ -312,14 +322,46 @@ def assemble(meta, records):
     return dict(series=next(iter(series),None),groups=result,cold=cold)
 
 
+def adjudicate(records, verdict=None):
+    """Свяжите ручное решение с конкретной попыткой, сохраняя исходный журнал."""
+    if verdict is None:
+        return records
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('Несколько решений для одной попытки')
+        return obj
+
+    opinions = json.loads(Path(verdict).read_text(),object_pairs_hook=unique)
+    if type(opinions) is not dict or not opinions or any(type(v) is not bool for v in opinions.values()):
+        raise ValueError('Нужны оценки true или false по идентификаторам попыток')
+    out = []
+    seen = set()
+    for shot in records:
+        attempt = shot['attempt']
+        if attempt in seen:
+            raise ValueError('Повторная попытка измерения')
+        seen.add(attempt)
+        if attempt in opinions:
+            if shot['quality_ok'] is not None and shot['quality_ok']!=opinions[attempt]:
+                raise ValueError('Исходное решение по попытке нельзя изменить')
+            shot = dict(shot,quality_ok=opinions[attempt])
+        out.append(shot)
+    if set(opinions)-seen:
+        raise ValueError('Оценка относится к другому запуску')
+    return out
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('manifest',type=Path)
     parser.add_argument('traces',nargs='*',type=Path)
+    parser.add_argument('--verdict',type=Path)
     opt=parser.parse_args()
     meta=corpus(opt.manifest)
     records=(json.loads(line) for path in opt.traces for line in path.read_text().splitlines() if line.strip())
-    print(json.dumps(assemble(meta,records),ensure_ascii=False,allow_nan=False))
+    print(json.dumps(assemble(meta,adjudicate(records,opt.verdict)),ensure_ascii=False,allow_nan=False))
 
 
 if __name__=='__main__':

@@ -77,6 +77,8 @@ def arguments():
     p.add_argument('--channel',choices=CHANNELS,default='engine')
     p.add_argument('--archive',type=Path)
     p.add_argument('--cold',action='store_true',help='Первую группу отметить как непрогретую')
+    p.add_argument('--stop-on-failure',action='store_true',
+                   help='Остановиться после первой группы с потерей, разрывом пары или отказом')
     p.add_argument('--gpu-layers',type=int,default=0)
     p.add_argument('--deadline',type=float,default=35)
     p.add_argument('--plan',action='store_true',help='Показать порядок и длительность без загрузки моделей')
@@ -152,12 +154,30 @@ def batch(rows, variant, options, environment, cold=False):
         yield [Case(Path(tmp)/(row['id']+'.sqlite'),row,variant,options,environment,cold) for row in rows]
 
 
+def failures(result,row):
+    from voice12_measure import measure
+    report=measure(result,row)
+    flags=[k for k in ('missing_receiver','unserved','word_loss','preempted','false_end',
+                       'duplicate','unpaired_review') if report[k]]
+    if report['quality'] is False:
+        flags.append('rejected')
+    if not row['response'] and any(e['event'] in ('first_sent','heard') for e in result['events']):
+        flags.append('unexpected_answer')
+    return flags
+
+
 def main():
     options = arguments()
     meta = corpus(options.manifest)
     flow = list(groups(meta, options.load, ids=options.ids, limit=options.limit, variants=options.variants))
+    if options.full and options.cold:
+        # Холодный запуск на отдельной БД. Ни один участник измеряемой сетки не удаляется.
+        flow.insert(0,flow[0])
     if options.plan:
-        print(json.dumps(dict(batches=len(flow),observations=sum(len(group) for _,group in flow),
+        count=sum(len(group) for _,group in flow)
+        cold=options.load if options.cold else 0
+        print(json.dumps(dict(batches=len(flow),observations=count,
+                 cold_observations=cold,warm_observations=count-cold,
                  channel=options.channel,load=options.load,wav_wall_s=round(sum(max(r['samples']
                  for r in group)/16000 for _,group in flow),3),
                  order=[(mode,[r['id'] for r in rows]) for mode,rows in flow]),ensure_ascii=False))
@@ -176,9 +196,17 @@ def main():
         for index,(mode,rows) in enumerate(flow):
             with batch(rows,mode,options,run.environment,cold=options.cold and not index) as work:
                 run(work)
+                issues=[]
                 for case in work:
-                    out.write(json.dumps(case.result(),ensure_ascii=False,allow_nan=False)+'\n')
+                    result=case.result()
+                    out.write(json.dumps(result,ensure_ascii=False,allow_nan=False)+'\n')
                     out.flush()
+                    if options.stop_on_failure:
+                        faults=failures(result,case.row)
+                        if faults:
+                            issues.append((mode,case.row['id'],faults))
+                if issues:
+                    raise SystemExit('Остановка после текущей группы: '+json.dumps(issues,ensure_ascii=False))
 
 
 if __name__ == '__main__':
