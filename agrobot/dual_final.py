@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .dual import DualError, digest, encode
 from .dual_quotes import normalized, source, words, _COMMAND, _CORRECTION, _YES, _UNCERTAIN
@@ -131,7 +132,10 @@ def _project(snapshot, opts, salt):
     permitted = set(opts['fields'])
     turns, fields, open_, confirmations = [], [], [], []
     ids, fragments = {}, {}
-    samples = snapshot['turns'][-40:] if 'text' in permitted else []
+    # A single sentence can mix fields and verbalize a hidden value in words.
+    # No safe span map exists for that case. Never forward the unfiltered quote.
+    complete_access = all(path in permitted for path, _ in _specs(snapshot['schema']))
+    samples = snapshot['turns'][-40:] if 'text' in permitted and complete_access else []
     for t in samples:
         if t['role'] != 'subscriber' or _COMMAND.search(t['text']):
             continue
@@ -338,10 +342,18 @@ def _check_versions(scope, snapshot):
             raise ValueError('version_mismatch')
 
 
+def _same_store(db, dual):
+    main = next((r[2] for r in db.execute('PRAGMA database_list') if r[1]=='main'), None)
+    if not main or Path(main).resolve()!=dual.path:
+        raise PermissionError('foreign_database')
+
+
 def capture(db, dual, scope, snapshot):
     """A second independent seal. A later turn cannot overwrite the first snapshot."""
     _check_versions(scope, snapshot)
     _index(snapshot)
+    if dual:
+        _same_store(db, dual)
     if not dual or not dual.owner or scope['contact'] == 'training':
         raise ValueError('not_a_line')
     with nullcontext() if db.in_transaction else db:
@@ -422,6 +434,7 @@ def prepare(db, actor, packet, dual):
     from .post_call import _accepted, _projection_inputs
     if not dual:
         return None
+    _same_store(db, dual)
     if db.in_transaction:
         raise ValueError('network_inside_transaction')
     run, row = _accepted(db, actor, packet)
