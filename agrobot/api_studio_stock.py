@@ -15,7 +15,7 @@ import time
 
 from . import read_http, read_references, stock, stock_http, stock_tools
 from .api_campaigns import Conflict, key, now, version as check_version
-from .api_studio import _publish_state
+from .api_studio import _publish_state, _studio_session
 from .tools import authorize_tool
 
 
@@ -271,17 +271,27 @@ class StockDesk:
             item.update(reads.get(item['request_id'], {}))
         return journal
 
-    def begin(self, cid, rid, view, enabled):
+    @staticmethod
+    def _slot(cid, studio_session):
+        return cid if studio_session is None else (cid, _studio_session(studio_session))
+
+    def begin(self, cid, rid, view, enabled, studio_session=None):
+        slot = self._slot(cid, studio_session)
         with self.lock:
-            self.answers.pop(cid, None)
+            self.answers.pop(slot, None)
             if enabled:
                 self._current(cid, view)
-                self.answers[cid] = dict(turn=rid, view=view)
+                now = time.monotonic()
+                self.answers = {k: v for k, v in self.answers.items() if v['until'] > now}
+                if studio_session is not None and sum(isinstance(k, tuple) for k in self.answers) >= 128:
+                    raise Conflict('studio_session: достигнут лимит одновременных справок склада')
+                self.answers[slot] = dict(turn=rid, view=view, until=now + 120)
 
-    def cancel(self, cid, rid):
+    def cancel(self, cid, rid, studio_session=None):
+        slot = self._slot(cid, studio_session)
         with self.lock:
-            if self.answers.get(cid, {}).get('turn') == rid:
-                self.answers.pop(cid, None)
+            if self.answers.get(slot, {}).get('turn') == rid:
+                self.answers.pop(slot, None)
 
     def _read(self, cid, view, rid, model, text, purpose):
         server = self._current(cid, view)
@@ -339,19 +349,23 @@ class StockDesk:
         reply = f"По данным склада, {subject}. Свободных единиц — {ref['stock']}."
         return reply, [ref]
 
-    def finish(self, cid, rid, view, text, reply, references):
+    def finish(self, cid, rid, view, text, reply, references, studio_session=None):
+        slot = self._slot(cid, studio_session)
         with self.lock:
-            if self.answers.get(cid) != dict(turn=rid, view=view):
+            item = self.answers.get(slot)
+            if (not item or item['turn'] != rid or item['view'] != view or 'reference' in item
+                    or item['until'] <= time.monotonic()):
                 raise Conflict('request_id: вопрос изменился или отменён')
             if not references:
-                self.answers.pop(cid, None)
+                self.answers.pop(slot, None)
                 return
-            self.answers[cid].update(text=text, reply=reply, reference=references[0], until=time.monotonic() + 120)
+            item.update(text=text, reply=reply, reference=references[0], until=time.monotonic() + 120)
 
-    def voice(self, cid, request_id):
+    def voice(self, cid, request_id, studio_session=None):
         self.service.campaign(cid)
+        slot = self._slot(cid, studio_session)
         with self.lock:
-            item = self.answers.get(cid)
+            item = self.answers.get(slot)
             if (not item or item['turn'] != request_id or not item.get('reference')
                     or item['until'] <= time.monotonic()):
                 raise Conflict('request_id: задайте вопрос о наличии заново')
@@ -365,7 +379,7 @@ class StockDesk:
                     config_version=view['config_version'], manager_version=view['manager_version'])
         fresh = self._read(cid, view, request_id, prior['resource'], item['text'], 'voice')
         with self.lock:
-            if (self.answers.get(cid) is not item or item['until'] <= time.monotonic() or not fresh
+            if (self.answers.get(slot) is not item or item['until'] <= time.monotonic() or not fresh
                     or fresh['catalog_id'] != prior['catalog_id'] or fresh['stock'] != prior['stock']
                     or fresh['request_id'] == prior['request_id']):
                 raise Conflict('stock: данные изменились. Запросите актуальную справку')

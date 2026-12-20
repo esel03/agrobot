@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .api_campaigns import Conflict, PublicationConflict, now
 from .api_reports import Reports
-from .api_studio import LocalStudio, StudioUnavailable
+from .api_studio import LocalStudio, StudioUnavailable, _studio_session
 
 
 _STATIC = Path(__file__).resolve().parent / 'static'
@@ -32,6 +32,17 @@ def _body(body, required, optional=()):
     if missing or extra:
         raise ValueError(f'{sorted(missing or extra)[0]}: проверьте поля запроса')
     return body
+
+
+def _studio_body(request, body, required, optional=()):
+    # The browser preserves the original JSON contract. Direct clients may use a body field.
+    data = _body(body, required, (*optional, 'studio_session'))
+    sessions = request.headers.getlist('x-studio-session')
+    if not sessions:
+        return data
+    if len(sessions) != 1 or data.get('studio_session', sessions[0]) != sessions[0]:
+        raise ValueError('studio_session: неоднозначный идентификатор сеанса')
+    return dict(data, studio_session=_studio_session(sessions[0]))
 
 
 def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None, studio=None, allow_training=False,
@@ -297,22 +308,22 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
         return studio.transcribe(service, cid, **_body(body, ('wav',)))
 
     @app.post(_C + '/dialogue')
-    def dialogue(cid: str, body: dict):
-        return studio.dialogue(service, cid, **_body(body, ('config_version', 'text'),
+    def dialogue(cid: str, body: dict, request: Request):
+        return studio.dialogue(service, cid, **_studio_body(request, body, ('config_version', 'text'),
             ('history', 'request_id', 'price_approval', 'check_stock', 'rental_session', 'rental_version',
              'rehearsal', 'manager_version', 'collection_id', 'collection_version', 'correction')))
 
     @app.post(_C + '/prices/preview')
-    def preview_prices(cid: str, body: dict):
-        return studio.prices.preview(service, cid, **_body(body, ('config_version', 'source_id')))
+    def preview_prices(cid: str, body: dict, request: Request):
+        return studio.prices.preview(service, cid, **_studio_body(request, body, ('config_version', 'source_id')))
 
     @app.post(_C + '/prices/confirm')
-    def confirm_prices(cid: str, body: dict):
-        return studio.prices.confirm(service, cid, **_body(body, ('token', 'confirm')))
+    def confirm_prices(cid: str, body: dict, request: Request):
+        return studio.prices.confirm(service, cid, **_studio_body(request, body, ('token', 'confirm')))
 
     @app.post(_C + '/prices/revoke')
-    def revoke_prices(cid: str, body: dict):
-        return studio.prices.revoke(service, cid, **_body(body, ('price_approval',)))
+    def revoke_prices(cid: str, body: dict, request: Request):
+        return studio.prices.revoke(service, cid, **_studio_body(request, body, ('price_approval',)))
 
     @app.post(_C + '/collection/voice')
     def voice_source(cid: str, body: dict):
@@ -321,13 +332,14 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
         return Response(data, media_type='audio/wav', headers=headers)
 
     @app.post(_C + '/prices/voice')
-    def voice_prices(cid: str, body: dict):
-        data, headers = studio.prices.voice(service, cid, **_body(body, ('price_approval', 'request_id')))
+    def voice_prices(cid: str, body: dict, request: Request):
+        data, headers = studio.prices.voice(service, cid,
+            **_studio_body(request, body, ('price_approval', 'request_id')))
         return Response(data, media_type='audio/wav', headers=headers)
 
     @app.post(_C + '/dialogue/cancel')
-    def cancel(cid: str, body: dict):
-        return studio.cancel(service, cid, **_body(body, ('request_id',)))
+    def cancel(cid: str, body: dict, request: Request):
+        return studio.cancel(service, cid, **_studio_body(request, body, ('request_id',)))
 
     if stock is not None:
         @app.post(_C + '/stock/preview')
@@ -343,8 +355,8 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
             return stock.journal(cid)
 
         @app.post(_C + '/stock/voice')
-        def voice_stock(cid: str, body: dict):
-            data, headers = stock.voice(cid, **_body(body, ('request_id',)))
+        def voice_stock(cid: str, body: dict, request: Request):
+            data, headers = stock.voice(cid, **_studio_body(request, body, ('request_id',)))
             return Response(data, media_type='audio/wav', headers=headers)
 
     if training is not None:

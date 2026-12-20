@@ -35,6 +35,8 @@ _IRINA = '4b728cb782e535c3042df35a7f29c08a720e72ceb3ad681d5bc786db4011fadd'
 _IRINA_CONFIG = 'f525573fbc96f2f8c07cb4a1299496bd1aee3b807c81a27f408a6a282310491f'
 _DMITRI = '9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a'
 _DMITRI_CONFIG = 'c3741c9c1558fc38e902fd80d39155c32a7d019d7d17e3a43eac66b7bd3fbe09'
+_MAX_TURNS = 12
+_TURN_TIMEOUT = 30
 _RATES = {8000, 16000, 22050, 24000, 32000, 44100, 48000}
 _COMMERCIAL = re.compile(r'\b(?:рубл\w*|евро|доллар\w*|цен[ауые]|стоит|'
                          r'доступ(?:на|но|ен|ны)|заброниров\w*|подтвержда\w*|зарегистрир\w*|'
@@ -107,6 +109,12 @@ def _identity(data):
     if not isinstance(data, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,96}', data):
         raise ValueError('request_id: неверный идентификатор')
     return data
+
+
+def _studio_session(value):
+    if value is not None and (not isinstance(value, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,96}', value)):
+        raise ValueError('studio_session: неверный идентификатор сеанса')
+    return value
 
 
 def _publish_state(service, cid, expected):
@@ -371,7 +379,6 @@ class LocalStudio:
         self.rentals = RentalSessions()
         self._active = {}
         self._state = Lock()
-        self._generation = Lock()
         if type(asr_workers) is not int or asr_workers not in (1, 2):
             raise ValueError('asr_workers: допустимы один или два распознавателя')
         self._workers = asr_workers if whisper_path is not None else 0
@@ -417,47 +424,70 @@ class LocalStudio:
         return dict(llm=self._llm is not None, asr=bool(self._workers), asr_workers=self._workers, tts=bool(self._voices),
                     voices=list(self._voices), operations=False, dial=False)
 
-    def cancel(self, service, cid, request_id):
-        service.campaign(cid)
-        address = (service.owner, cid, _identity(request_id))
-        self.prices.cancel(service, cid, request_id)
+    def _discard_answers(self, service, cid, request_id, studio_session):
+        self.prices.cancel(service, cid, request_id, studio_session)
         if service.stock is not None:
-            service.stock.cancel(cid, request_id)
+            service.stock.cancel(cid, request_id, studio_session)
+
+    def cancel(self, service, cid, request_id, studio_session=None):
+        service.campaign(cid)
+        _studio_session(studio_session)
+        address = (service.owner, cid, _identity(request_id))
         with self._state:
-            stop = self._active.get(address)
-            if stop is not None:
-                stop.set()
-            return dict(request_id=request_id, cancelled=stop is not None)
+            active = self._active.get(address)
+            matched = active is not None and active[1] == studio_session
+            if matched:
+                active[0].set()
+            self._discard_answers(service, cid, request_id, studio_session)
+            return dict(request_id=request_id, cancelled=matched)
 
     @contextmanager
-    def _turn(self, address, *, commits=None):
+    def _turn(self, address, *, studio_session=None, commits=None, service=None):
+        """Reserve a turn, never the model. Only state changes hold the registry lock."""
         stop = Event()
-        timer = Timer(30, stop.set)
+        timer = Timer(_TURN_TIMEOUT, stop.set)
         timer.daemon = True
         with self._state:
-            if address in self._active or not self._generation.acquire(blocking=False):
-                raise Conflict('request_id: занято другой генерацией')
-            self._active[address] = stop
-        timer.start()
+            if address in self._active:
+                raise Conflict('request_id: запрос уже выполняется')
+            if studio_session is not None and any(
+                    key[:2] == address[:2] and session == studio_session
+                    for key, (_, session) in self._active.items()):
+                raise Conflict('studio_session: дождитесь ответа на предыдущую реплику')
+            if len(self._active) >= _MAX_TURNS:
+                raise Conflict('request_id: достигнут лимит одновременных запросов')
+            self._active[address] = stop, studio_session
+        deadline = time.monotonic() + _TURN_TIMEOUT
         completed = False
         try:
+            timer.start()
             yield stop
             completed = True
         finally:
             timer.cancel()
             with self._state:
                 self._active.pop(address, None)
+                committed = False
                 try:
-                    if stop.is_set():
+                    if stop.is_set() or time.monotonic() >= deadline:
                         raise Conflict('request_id: генерация отменена или истекло время ожидания')
-                    if completed and commits:
-                        for item in commits:
-                            if callable(item):
-                                item()
-                            else:
-                                self.rentals.commit(*item)
+                    if completed:
+                        for commit in commits or ():
+                            commit()
+                        committed = True
                 finally:
-                    self._generation.release()
+                    if not committed and service is not None:
+                        self._discard_answers(service, address[1], address[2], studio_session)
+
+    def _commit_rental(self, session, expected, cancelled):
+        # begin() gives each turn a private copy. Recheck under _state before installing it.
+        if expected is not None:
+            active = self.rentals.active.get(session['session_id'])
+            if not active or active['until'] <= time.monotonic() or active['version'] != expected:
+                raise Conflict('rental_version: карточка уже изменена или истёк срок беседы')
+        elif not cancelled and session['items'] and len(self.rentals.active) >= 64:
+            raise Conflict('rental_session: слишком много активных карточек')
+        self.rentals.commit(session, cancelled)
 
     def voice(self, service, mid, **body):
         return self.voice_result(service, mid, **body)[0]
@@ -547,7 +577,7 @@ class LocalStudio:
     def dialogue(self, service: Queue, cid, text, config_version, history=None, request_id=None,
                  price_approval=None, check_stock=False, rental_session=None, rental_version=None,
                  rehearsal=False, manager_version=None, collection_id=None, collection_version=None,
-                 correction=None):
+                 correction=None, studio_session=None):
         def current():
             return _publish_state(service, cid, config_version)
         def live():
@@ -580,9 +610,10 @@ class LocalStudio:
         text = _text(text)
         rows = _history([] if collection_id is not None or history is None else history)
         rid = _identity(request_id if request_id is not None else key())
+        _studio_session(studio_session)
         if rehearsal:
             start = time.monotonic()
-            with self._turn((service.owner, cid, rid)) as stop:
+            with self._turn((service.owner, cid, rid), studio_session=studio_session) as stop:
                 details = {}
                 if _STOP.search(text):
                     kind, reply = 'cancelled', 'Запрос отменён.'
@@ -605,7 +636,7 @@ class LocalStudio:
                 raise Conflict('collection_id: смешение разных карточек запрещено')
             commits = []
             start = time.monotonic()
-            with self._turn((service.owner, cid, rid), commits=commits) as stop:
+            with self._turn((service.owner, cid, rid), studio_session=studio_session, commits=commits) as stop:
                 answer, commit = self.conversations.turn(
                     service, cid, view, text, rid, collection_id, collection_version, correction,
                     self._llm.backend, stop, live)
@@ -623,11 +654,13 @@ class LocalStudio:
             warnings.append('Нет доступных подключённых инструментов. Цена и наличие не подтверждены.')
         start = time.monotonic()
         commits = []
-        with self._turn((service.owner, cid, rid), commits=commits) as stop:
-            session = self.rentals.begin(service, cid, view, rental_session, rental_version, rid, check_stock)
-            self.prices.begin(service, cid, price_approval, rid)
+        with self._turn((service.owner, cid, rid), studio_session=studio_session, commits=commits,
+                        service=service) as stop:
+            with self._state:
+                session = self.rentals.begin(service, cid, view, rental_session, rental_version, rid, check_stock)
+            self.prices.begin(service, cid, price_approval, rid, studio_session)
             if service.stock is not None:
-                service.stock.begin(cid, rid, view, check_stock)
+                service.stock.begin(cid, rid, view, check_stock, studio_session)
             targets = _catalog(view['template'], text)
             context = ' '.join((brief['role'] + '. ' + brief['goal']).split())[:1024]
             request = request_for(text, context, targets)
@@ -670,7 +703,8 @@ class LocalStudio:
                         else:
                             warnings.append('Показан текущий остаток. Бронирование не выполнялось.')
                     elif price_approval is not None and not offer:
-                        reply, references = self.prices.prepare(service, cid, price_approval, text, result, stop)
+                        reply, references = self.prices.prepare(service, cid, price_approval, text, result, stop,
+                                                                studio_session)
                         if not references:
                             warnings.append('Нет однозначной подтверждённой справки на все условия. Цена не названа.')
                         else:
@@ -689,11 +723,13 @@ class LocalStudio:
             if _publish_state(service, cid, config_version) != view:
                 raise Conflict('config_version: за время проверки изменилась публикация')
             if price_approval is not None:
-                self.prices.finish(service, cid, price_approval, rid, reply, references)
+                self.prices.finish(service, cid, price_approval, rid, reply, references, studio_session)
             if check_stock:
-                service.stock.finish(cid, rid, view, text, reply, references)
+                service.stock.finish(cid, rid, view, text, reply, references, studio_session)
             if session is not None:
-                commits.append((session, result['kind'] == 'cancelled'))
+                def commit_rental():
+                    self._commit_rental(session, rental_version, result['kind'] == 'cancelled')
+                commits.append(commit_rental)
             return dict(result, request_id=rid, text=reply, model=self._llm.capabilities()['model'],
                         config_version=config_version, manager_version=view['manager_version'],
                         elapsed_ms=round((time.monotonic() - start) * 1000), warnings=warnings,

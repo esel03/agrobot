@@ -81,7 +81,7 @@ def _speech(rows, stop):
 
 
 class PriceDesk:
-    """Разрешения и последняя озвучиваемая справка живут только на этом экземпляре."""
+    """Одно разрешение на вкладку или кампанию, последняя справка на диалог."""
 
     def __init__(self, studio, publish_state, crops):
         self.studio = studio
@@ -92,6 +92,29 @@ class PriceDesk:
         self.pending = {}
         self.current = {}
         self.answers = {}
+
+    @staticmethod
+    def _slot(service, cid, studio_session):
+        if studio_session is not None and (not isinstance(studio_session, str)
+                                           or not re.fullmatch('[a-zA-Z0-9_-]{1,96}', studio_session)):
+            raise ValueError('studio_session: укажите идентификатор диалога')
+        return service.owner, cid, studio_session
+
+    def _drop_grant(self, slot):
+        # Общее разрешение могло использоваться несколькими диалогами. Отзыв
+        # касается только их ответов, а не отдельных разрешений соседних вкладок.
+        grant = self.current.pop(slot, None)
+        if grant is not None:
+            for address, answer in tuple(self.answers.items()):
+                if address[:2] == slot[:2] and answer['approval'] == grant['approval']:
+                    del self.answers[address]
+
+    @staticmethod
+    def _capacity(records, slot):
+        # Безымянный диалог прежнего интерфейса всегда имеет своё место.
+        if slot[2] is not None and slot not in records and sum(
+                k[:2] == slot[:2] and k[2] is not None for k in records) >= 128:
+            raise Conflict('studio_session: слишком много открытых диалогов с прайсом')
 
     def _catalog(self, service, cid, config_version, source_id):
         view = self.publish_state(service, cid, config_version)
@@ -149,49 +172,57 @@ class PriceDesk:
     def _visible(record):
         return dict(record['data'], expires_at=record['until'].isoformat())
 
-    def preview(self, service, cid, config_version, source_id):
+    def preview(self, service, cid, config_version, source_id, studio_session=None):
+        slot = self._slot(service, cid, studio_session)
         data, deadline = self._catalog(service, cid, config_version, source_id)
         token = key()
         with self.lock:
             self.pending = {k: v for k, v in self.pending.items() if self._valid(v)}
             if len(self.pending) >= 128:
                 raise Conflict('token: слишком много открытых предложений')
-            record = dict(data=data, owner=service.owner, until=min(deadline, now() + timedelta(minutes=5)),
+            record = dict(data=data, slot=slot, until=min(deadline, now() + timedelta(minutes=5)),
                           timer=time.monotonic() + 300)
             self.pending[token] = record
             return dict(self._visible(record), token=token)
 
-    def confirm(self, service, cid, token, confirm):
+    def confirm(self, service, cid, token, confirm, studio_session=None):
         if confirm is not True:
             raise ValueError('confirm: подтвердите проверенные условия прайса')
+        slot = self._slot(service, cid, studio_session)
         with self.lock:
             record = self.pending.get(token)
-            if not self._valid(record) or record['owner'] != service.owner or record['data']['campaign_id'] != cid:
+            if not self._valid(record) or record['slot'] != slot:
                 raise Conflict('token: заново проверьте действующую публикацию')
             expected = record['data']
             current, deadline = self._catalog(service, cid, expected['config_version'], expected['source_id'])
             if expected != current or not self._valid(record):
                 raise Conflict('token: условия изменились, проверьте их ещё раз')
-            slot = service.owner, cid
+            for address, previous in tuple(self.current.items()):
+                if not self._valid(previous):
+                    self._drop_grant(address)
+            self._capacity(self.current, slot)
             grant = dict(data=current, until=deadline, timer=time.monotonic() + 900, approval=key())
+            self._drop_grant(slot)
             self.current[slot] = grant
+            # В этой вкладке прежде мог применяться общий прайс.
             self.answers.pop(slot, None)
             del self.pending[token]
             return dict(self._visible(grant), price_approval=grant['approval'])
 
-    def revoke(self, service, cid, price_approval):
+    def revoke(self, service, cid, price_approval, studio_session=None):
         service.campaign(cid)
-        slot = service.owner, cid
+        slot = self._slot(service, cid, studio_session)
         with self.lock:
             if slot not in self.current or self.current[slot]['approval'] != price_approval:
                 raise Conflict('price_approval: разрешение уже не действует')
-            del self.current[slot]
-            self.answers.pop(slot, None)
+            self._drop_grant(slot)
             return dict(revoked=True)
 
-    def _check(self, service, cid, approval):
-        slot = service.owner, cid
-        grant = self.current.get(slot)
+    def _check(self, service, cid, approval, studio_session=None):
+        slot = self._slot(service, cid, studio_session)
+        # Именованное разрешение имеет приоритет. Общее допустимо лишь при
+        # явной передаче его ключа и отсутствии собственного разрешения.
+        grant = self.current.get(slot) or self.current.get((service.owner, cid, None))
         if not self._valid(grant) or grant['approval'] != approval:
             raise Conflict('price_approval: подтвердите актуальный источник')
         data = grant['data']
@@ -200,16 +231,21 @@ class PriceDesk:
             raise Conflict('price_approval: изменились условия или истёк срок')
         return data
 
-    def begin(self, service, cid, approval, rid):
-        slot = service.owner, cid
+    def begin(self, service, cid, approval, rid, studio_session=None):
+        slot = self._slot(service, cid, studio_session)
         with self.lock:
-            self.answers.pop(slot, None)
-            if approval is not None:
-                self._check(service, cid, approval)
-                self.answers[slot] = dict(id=rid, approval=approval)
+            if studio_session is None or approval is None:
+                # Прежний интерфейс сбрасывает справку при любом новом вопросе.
+                self.answers.pop(slot, None)
+            if approval is None:
+                return
+            # Чужое разрешение не должно выбивать ответ другой вкладки.
+            self._check(service, cid, approval, studio_session)
+            self._capacity(self.answers, slot)
+            self.answers[slot] = dict(id=rid, approval=approval)
 
-    def cancel(self, service, cid, rid):
-        slot = service.owner, cid
+    def cancel(self, service, cid, rid, studio_session=None):
+        slot = self._slot(service, cid, studio_session)
         with self.lock:
             if self.answers.get(slot, {}).get('id') == rid:
                 self.answers.pop(slot, None)
@@ -254,12 +290,12 @@ class PriceDesk:
                  for crop, q in zip(parsed['crops'], parsed['quotes'], strict=True)]
         return validate(dict(kind=parsed['kind'], items=items), text, targets)
 
-    def prepare(self, service, cid, approval, text, decision, stop):
+    def prepare(self, service, cid, approval, text, decision, stop, studio_session=None):
         crops = _asked(text, decision, self.forms)
         if not crops:
             return None, []
         with self.lock:
-            data = self._check(service, cid, approval)
+            data = self._check(service, cid, approval, studio_session)
         rows = {r['crop']: r for r in data['rows']}
         refs = []
         mid = data['manager_id']
@@ -283,10 +319,10 @@ class PriceDesk:
         reply = _speech(refs, stop)
         return (reply, refs) if reply else (None, [])
 
-    def finish(self, service, cid, approval, rid, reply, references):
-        slot = service.owner, cid
+    def finish(self, service, cid, approval, rid, reply, references, studio_session=None):
+        slot = self._slot(service, cid, studio_session)
         with self.lock:
-            self._check(service, cid, approval)
+            self._check(service, cid, approval, studio_session)
             if self.answers.get(slot) != dict(id=rid, approval=approval):
                 raise Conflict('request_id: вопрос изменился или отменён')
             if references:
@@ -294,10 +330,10 @@ class PriceDesk:
             else:
                 self.answers.pop(slot, None)
 
-    def voice(self, service, cid, price_approval, request_id):
-        slot = service.owner, cid
+    def voice(self, service, cid, price_approval, request_id, studio_session=None):
+        slot = self._slot(service, cid, studio_session)
         with self.lock:
-            data = self._check(service, cid, price_approval)
+            data = self._check(service, cid, price_approval, studio_session)
             answer = self.answers.get(slot)
             if (not answer or not answer.get('references') or answer['id'] != request_id
                     or answer['approval'] != price_approval):
@@ -307,7 +343,7 @@ class PriceDesk:
                                          text=answer['text'], campaign_id=cid, config_version=data['config_version'],
                                          manager_version=data['manager_version'])
         with self.lock:
-            self._check(service, cid, price_approval)
+            self._check(service, cid, price_approval, studio_session)
             if self.answers.get(slot) is not answer:
                 raise Conflict('request_id: вопрос изменился или отменён')
             return audio

@@ -1,4 +1,6 @@
 'use strict';
+// Ключ существует лишь в памяти текущей вкладки, включая запросы отмены при её закрытии.
+const studioSession=uuid();
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
@@ -693,6 +695,8 @@ async function api(path,method='GET',body,blob=false,signal) {
   if(method!=='GET') {
     if(!S.tree?.csrf)throw Error('Не получен ключ сессии. Обновите страницу.');
     headers['X-CSRF-Token']=S.tree.csrf;headers['Content-Type']='application/json';
+    if(/\/(?:dialogue(?:\/cancel)?|prices\/(?:preview|confirm|revoke|voice)|stock\/voice)$/.test(path))
+      headers['X-Studio-Session']=studioSession;
   }
   let response;
   try {response=await fetch('/api'+path,{method,headers,signal,credentials:'same-origin',mode:'same-origin',
@@ -2071,15 +2075,20 @@ document.addEventListener('play',e=>{
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.open)closeTree();});
 window.addEventListener('pagehide',()=>{
   const approved=forgetPrices();
+  const headers={'Content-Type':'application/json'};
+  if(approved||currentTurn){
+    headers['X-CSRF-Token']=S.tree.csrf;
+    headers['X-Studio-Session']=studioSession;
+  }
   if(approved)fetch('/api/campaigns/'+enc(approved.campaign_id)+'/prices/revoke',{method:'POST',keepalive:true,mode:'same-origin',redirect:'error',
-    headers:{'Content-Type':'application/json','X-CSRF-Token':S.tree.csrf},
+    headers,
     body:JSON.stringify({price_approval:approved.price_approval})}).catch(()=>{});
   S.history=[];S.rental=null;$('#rental-card')?.replaceChildren();releasePreview();
   $('#conversation')?.replaceChildren();$('#recognized')?.replaceChildren();
   if(!currentTurn)return;
   currentTurn.discard=true;
   fetch('/api'+campaign('/dialogue/cancel'),{method:'POST',keepalive:true,mode:'same-origin',redirect:'error',
-    headers:{'Content-Type':'application/json','X-CSRF-Token':S.tree.csrf},
+    headers,
     body:JSON.stringify({request_id:currentTurn.request_id})}).catch(()=>{});
 });
 window.addEventListener('beforeunload',event=>{

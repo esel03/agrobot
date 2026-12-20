@@ -49,8 +49,13 @@ class _Qwen:
                 raise ValueError('unapproved GGUF')
         self.configuration = path, layers
         self._lock = Lock()
-        self._llama = llama_cpp.Llama(model_path=str(path), n_ctx=4096, n_batch=128,
-                                       n_gpu_layers=layers, verbose=False)
+        self._batched = bool(layers)
+        if self._batched:
+            from .qwen_batch import BatchedDecoder
+            self._llama = BatchedDecoder(path, layers)
+        else:
+            self._llama = llama_cpp.Llama(model_path=str(path), n_ctx=4096, n_batch=128,
+                                           n_gpu_layers=layers, verbose=False)
         self._grammar = llama_cpp.LlamaGrammar.from_json_schema
         self._criteria = llama_cpp.StoppingCriteriaList
 
@@ -64,44 +69,47 @@ class _Qwen:
         form = None
         if request.get('task') == 'interpret' and schema == response_schema(request):
             form = choice_form(request)
-        while not stop.is_set():
-            if self._lock.acquire(timeout=.02):
-                break
+        batched = getattr(self, '_batched', False)
+        model = self._llama.model if batched else self._llama
+        limit = 4096 - _OUTPUT_TOKENS
+        if form:
+            tokens = model.tokenize(_prompt(form[0], compact=True), add_bos=False, special=True)
+            if len(tokens) > limit:
+                form = None
+        if form:
+            schema = form[1]
         else:
+            tokens = model.tokenize(prompt, add_bos=False, special=True)
+            if len(tokens) > limit:
+                raise ValueError('context overflow')
+        if stop.is_set():
             return None
-        try:
-            if stop.is_set():
-                return None
-            # Pick the representation before inference, never retry a model answer.
-            limit = self._llama.n_ctx() - _OUTPUT_TOKENS
-            if form:
-                tokens = self._llama.tokenize(_prompt(form[0], compact=True), add_bos=False, special=True)
-                if len(tokens) > limit:
-                    form = None
-            if form:
-                schema = form[1]
+        grammar = self._grammar(json.dumps(schema, ensure_ascii=False), verbose=False)
+        if batched:
+            result = self._llama.create_completion(prompt=tokens, max_tokens=_OUTPUT_TOKENS,
+                                                   grammar=grammar, stop=stop)
+        else:
+            while not stop.is_set():
+                if self._lock.acquire(timeout=.02):
+                    break
             else:
+                return None
+            try:
                 if stop.is_set():
                     return None
-                tokens = self._llama.tokenize(prompt, add_bos=False, special=True)
-                if len(tokens) > limit:
-                    raise ValueError('context overflow')
-            if stop.is_set():
-                return None
-            grammar = self._grammar(json.dumps(schema, ensure_ascii=False), verbose=False)
-            if stop.is_set():
-                return None
-            result = self._llama.create_completion(prompt=tokens, temperature=0, max_tokens=_OUTPUT_TOKENS,
-                grammar=grammar, stop=['<|im_end|>'], stopping_criteria=self._criteria([lambda *_: stop.is_set()]))
-            item, = result['choices']
-            if stop.is_set() or item['finish_reason'] != 'stop':
-                return None
-            if not form:
-                return item['text']
-            answer = json.loads(item['text'], object_pairs_hook=_unique_object, parse_constant=_invalid_number)
-            return json.dumps(expand_choice(answer, form), ensure_ascii=False, allow_nan=False)
-        finally:
-            self._lock.release()
+                result = self._llama.create_completion(prompt=tokens, temperature=0, max_tokens=_OUTPUT_TOKENS,
+                    grammar=grammar, stop=['<|im_end|>'], stopping_criteria=self._criteria([lambda *_: stop.is_set()]))
+            finally:
+                self._lock.release()
+        if result is None or stop.is_set():
+            return None
+        item, = result['choices']
+        if item['finish_reason'] != 'stop':
+            return None
+        if not form:
+            return item['text']
+        answer = json.loads(item['text'], object_pairs_hook=_unique_object, parse_constant=_invalid_number)
+        return json.dumps(expand_choice(answer, form), ensure_ascii=False, allow_nan=False)
 
     def generate(self, request, stop):
         system = ('Верни JSON с полями kind, question_id, text, references. Выбери первый актуальный '
