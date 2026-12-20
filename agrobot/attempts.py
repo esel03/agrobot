@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from .commands import _contact, _id, blocked, forbidden, utc
 from .delivery import _deadline, _integer, _interval, _window, resolve_timezone
-from .funnel import _CALLBACKS
+from .funnel import _CALLBACKS, promise_stage, spoken_busy, validate_funnel
 from .promises import build_promise
 from .resources import balances, bind, close_places, owns, release, reserve, set_limit
 from .scheduler import (_axes, _bounds, _needs_reconciliation, admission_policy, promise_bounds,
@@ -132,15 +132,34 @@ def mark_dispatched(db, aid, now, deadline, line=None, result='unknown'):
     db.execute("UPDATE attempt_jobs SET state='dispatched' WHERE attempt_id=?", (aid,))
 
 
+def _promise_rules(db, contact, params):
+    """Use only the run's immutable publication, never an inbound card's rules."""
+    if 'snapshot_id' not in params:
+        return None
+    sid = params['snapshot_id']
+    row = db.execute('SELECT body FROM config_snapshots WHERE snapshot_id=? AND owner_id=?',
+                     (sid, contact['owner_id'])).fetchone()
+    view = json.loads(row[0]) if row else {}
+    if (not _id(sid) or view.get('snapshot_id') != sid or view.get('campaign_id') != contact['campaign_id']
+            or any(view.get(k) != params[k] for k in ('manager_id', 'manager_version', 'config_version')
+                   if k in params)):
+        raise ValueError('promise.snapshot')
+    blocks = view['blocks']
+    validate_funnel(blocks['schema'], blocks['funnel'])
+    return blocks['funnel']
+
+
 def _promise_card(db, contact, params, data, spent, now):
     card = data['card']
     card.pop('time_agreement', None)
     agreement = data.get('agreement')
     if not isinstance(agreement, dict):
         agreement = {}
-    busy = card.get('busy_reported') is True
-    if busy and card.get('stage') != 'Б5':
-        card['stage'] = 'Б4'
+    funnel = _promise_rules(db, contact, params)
+    busy = spoken_busy(funnel, card, reported=card.get('busy_reported'), line=card.get('line'))
+    if busy:
+        card['stage'] = promise_stage(funnel, card.get('stage'), busy=True,
+                                      card=card, positions=card.get('positions'))
 
     def review(reason):
         card.pop('callback_at', None)
@@ -164,7 +183,8 @@ def _promise_card(db, contact, params, data, spent, now):
         return review('invalid_time')
     delivery, settings = run_policy(params)
     facts = _bounds(db, dict(data, due_at=due), contact, params, {}, spent)
-    facts.update(stage=card.get('stage'), busy=busy, positions=card.get('positions', []))
+    # The card was already qualified before checking for missing agreement.
+    facts.update(stage=card.get('stage'), positions=card.get('positions', []))
     if last.get('timezone') != (facts['contact_timezone'] or delivery.get('timezone')):
         return review('timezone_mismatch')
     result = build_promise(dict(agreement, agreed_at=agreed), delivery, settings, facts, datetime.fromisoformat(now))

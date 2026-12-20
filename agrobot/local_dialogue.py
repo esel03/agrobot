@@ -10,6 +10,10 @@ from threading import Event
 from uuid import uuid4
 
 from .audio_buffers import require_int
+from .agro_template import legacy_readback
+from .dialog_plan import field_descriptor
+from .field_values import field_spec, needs_spoken
+from .legacy_fields import legacy_measurement
 from .interruption import InterruptionTrace
 from .interruption_target import PlaybackKey, accepts_event
 from .knowledge import _invalid_number, _unique_object
@@ -163,34 +167,43 @@ def _supported(answer, request, state):
     return _current_quote(hit, text) and _reference_only(hit, request['final'], state)
 
 
-_OPEN_QUESTION = {
-    'vat': re.compile(r'(?:уточните )?ндс|с ндс или без'),
-    'amount': re.compile(r'(?:какой объ[её]м|какое количество|сколько(?: тонн| килограммов)?)'),
-    'price': re.compile(r'(?:какая цена|какова цена|сколько стоит|поч[её]м)(?: за (?:тонну|килограмм|партию))?'),
-}
-_OPEN_QUESTION['volume'] = _OPEN_QUESTION['amount']
-
-
-def _needs_correction(row):
+def _needs_correction(row, schema=None):
     # Unknown wording is not evidence that a readback contains no value.
-    pattern = _OPEN_QUESTION.get(row['field'])
     text = ' '.join(row['text'].casefold().split()).removesuffix('?').rstrip()
     if row.get('item_id'):
         text = text.removeprefix(row['item_id'].casefold() + ': ')
     elif row.get('table_key'):
         return False  # Asking for the address, not verifying a value.
-    return pattern is not None and not pattern.fullmatch(text)
+    if schema is not None:
+        try:
+            spec = field_spec(schema, row.get('table_key'), row['field'])
+            if not legacy_measurement(schema, row.get('table_key'), row['field'], spec):
+                question = field_descriptor(spec)['question']
+                return needs_spoken(spec) and text != ' '.join(question.casefold().split()).removesuffix('?').rstrip()
+        except (TypeError, KeyError, ValueError):
+            return True
+    return legacy_readback(row['field'], text)
 
 
-def _matches_correction(old, selected, final, card):
+def _matches_correction(old, selected, final, card, state=None):
     source = {k: final[k] for k in ('turn_id', 'revision', 'text')}
     if (not selected or selected['question_id'] == old['question_id']
             or not _location(old) or _location(selected) != _location(old)
             or not _same(selected.get('source'), source)):
         return False
 
+    state = state or {}
+    schema = state.get('schema')
+    if schema is not None:
+        try:
+            spec = field_spec(schema, old['table_key'], old['field'])
+            if legacy_measurement(schema, old['table_key'], old['field'], spec):
+                schema = None
+        except (TypeError, KeyError, ValueError):
+            return False
     return correction_body(old['field'], old['item_id'], old['text'], selected['text'], final['text'],
-                           card=card, table=old['table_key']) is not None
+                           card=card, table=old['table_key'], schema=schema,
+                           at=state.get('at'), timezone=state.get('timezone')) is not None
 
 
 def _location(row):
@@ -233,7 +246,7 @@ def _queue_rows(queue, question, clarifications):
     return rows
 
 
-def _interrupted_readbacks(queue, rows, resolved):
+def _interrupted_readbacks(queue, rows, resolved, schema=None):
     # A cancelled selection does not undo a previous playback interruption.
     # Direct player events may predate a dialogue and have no recorded text.
     readbacks = {}
@@ -244,17 +257,17 @@ def _interrupted_readbacks(queue, rows, resolved):
         key = attempt.question_id
         q = queue.questions[key]
         if (queue.statuses[key] not in ('planned', 'selected', 'aborted', 'delivery_unknown')
-                or q.is_resolved(resolved) or q.address in readbacks or q.field not in _OPEN_QUESTION):
+                or q.is_resolved(resolved) or q.address in readbacks):
             continue
         text = attempt.text or rows.get(key, {}).get('text', '')
         old = dict(question_id=key, table_key=q.table_id, item_id=q.item_id, field=q.field, text=text)
-        if _needs_correction(old) or (key in rows and _needs_correction(rows[key])):
+        if _needs_correction(old, schema) or (key in rows and _needs_correction(rows[key], schema)):
             old['local_playback'] = attempt.text is not None and index >= queue.attempt_history_start
             readbacks[q.address] = old
     return readbacks
 
 
-def _preferred_clarification(queue, rows, readbacks, final, resolved, card):
+def _preferred_clarification(queue, rows, readbacks, final, resolved, card, state=None):
     if not readbacks and not any(k in queue.correction_texts and k not in rows for k in queue.queue):
         return None
     independent = None
@@ -263,7 +276,7 @@ def _preferred_clarification(queue, rows, readbacks, final, resolved, card):
         if q.kind != 'clarification' or q.is_resolved(resolved) or key not in rows:
             continue
         old = readbacks.get(q.address)
-        if old and _matches_correction(old, rows[key], final, card):
+        if old and _matches_correction(old, rows[key], final, card, state):
             return key
         if not old and independent is None:
             independent = key
@@ -436,7 +449,7 @@ class DialogueSession:
                 if not _same(current, [row for row in original if row['question_id'] == key]):
                     return None
                 snapshot['clarifications'] = original
-            for key in ('owner_id', 'final_text', 'reference_basis', 'card'):
+            for key in ('owner_id', 'final_text', 'reference_basis', 'card', 'schema', 'at', 'timezone'):
                 if key in state:
                     snapshot[key] = state[key]
             return deepcopy(snapshot)
@@ -449,7 +462,7 @@ class DialogueSession:
             if (answer_kind != 'question'
                     or ((self._questions is None or old['local_playback'])
                         and work.key[1] != self._pipe.minimum_epoch)
-                    or not _matches_correction(old, work.question, work.final, work.state.get('card'))):
+                    or not _matches_correction(old, work.question, work.final, work.state.get('card'), work.state)):
                 return False
         work.checked_question = old
         return True
@@ -718,8 +731,9 @@ class DialogueSession:
         if self._active is not None:
             # A known bad correction must not displace a pending good one.
             if self._questions is not None:
-                readbacks = _interrupted_readbacks(pending, rows, addresses)
-                preferred = _preferred_clarification(pending, rows, readbacks, work.final, addresses, state.get('card'))
+                readbacks = _interrupted_readbacks(pending, rows, addresses, state.get('schema'))
+                preferred = _preferred_clarification(pending, rows, readbacks, work.final, addresses,
+                                                      state.get('card'), state)
                 if preferred:
                     work.question = rows[preferred]
                 work.checked_question = readbacks.get(_location(work.question))
@@ -733,8 +747,9 @@ class DialogueSession:
             if self._questions is not None:
                 pending = self._questions.state
         if self._questions is not None:
-            readbacks = _interrupted_readbacks(pending, rows, addresses)
-            preferred = _preferred_clarification(pending, rows, readbacks, work.final, addresses, state.get('card'))
+            readbacks = _interrupted_readbacks(pending, rows, addresses, state.get('schema'))
+            preferred = _preferred_clarification(pending, rows, readbacks, work.final, addresses,
+                                                  state.get('card'), state)
             queue = self._questions.select(addresses, correction_id=preferred)
             if not queue:
                 first = turn not in self._seen
@@ -747,7 +762,7 @@ class DialogueSession:
                 self._questions.commit_audio(work.selection, work.key, set(), None)
                 return _reject('question_mismatch')
             work.question = rows[work.selection.question_id]
-            readbacks = _interrupted_readbacks(queue, rows, addresses)
+            readbacks = _interrupted_readbacks(queue, rows, addresses, state.get('schema'))
             work.checked_question = readbacks.get(_location(work.question))
         if not self._check_correction(work):
             if work.selection:
@@ -763,6 +778,16 @@ class DialogueSession:
                 request['question'] = None
         if work.checked_question and 'item_id' in work.checked_question:
             request['references'] = []
+        if work.question and state.get('schema') is not None:
+            try:
+                # Only this field reaches local generation. Never send the whole card or
+                # let the model choose a position or a new address.
+                spec = field_spec(state['schema'], work.question.get('table_key'), work.question['field'])
+                request['field_spec'] = field_descriptor(spec)
+            except (TypeError, ValueError, KeyError):
+                if work.selection:
+                    self._questions.commit_audio(work.selection, work.key, set(), None)
+                return _reject('invalid_question_address')
         # A rejected selection must not advance the playback generation.
         if not self._pipe.bind_dialogue_epoch(self, state['playback_epoch']):
             if work.selection:

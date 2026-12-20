@@ -132,13 +132,15 @@ class Queue(Editor):
             campaign = self.campaign(cid, db)
             current_manager = campaign['published_manager_id']
             contacts = []
+            published = publication.current_view(db, self.owner, cid) if campaign['published_version'] else campaign
+            extras = imports.imported_index(db, self.owner, cid, published['blocks']['schema'])
             for number, active in db.execute('''SELECT c.contact_id,p.run_id FROM campaign_contacts c
                      JOIN recipients r USING(recipient_id) LEFT JOIN active_plans p USING(contact_id)
                      WHERE r.owner_id=? AND c.campaign_id=? ORDER BY c.contact_id''', (self.owner, cid)):
                 row = commands._contact(db, actor, number)
                 contacts.append(dict(contact_id=number, phone=row['phone_e164'], enterprise=row['enterprise'],
                                      timezone=row['timezone'], blocked=commands.blocked(row) or active is not None,
-                                     active_run_id=active))
+                                     active_run_id=active, fields=extras.get(number, {})))
             runs = []
             selected = None
             for row in db.execute('''SELECT * FROM attempt_runs WHERE owner_id=? AND campaign_id=?
@@ -195,6 +197,7 @@ class Queue(Editor):
         fields = view['blocks']['schema']
         stage = view['blocks']['funnel']['stages'][0]
         cards = {}
+        extras = imports.imported_index(db, self.owner, cid, fields)
         for number in ids:
             row = commands._contact(db, scope, number)
             if row is None:
@@ -202,8 +205,7 @@ class Queue(Editor):
             if commands.blocked(row) or db.execute('SELECT 1 FROM active_plans WHERE contact_id=?',
                                                    (number,)).fetchone():
                 raise Conflict('contact_ids: контакт заблокирован или уже в работе')
-            initial = {f['key']: row['phone_e164' if f['key'] == 'phone' else f['key']]
-                       for f in fields['fields'] if f['key'] in ('enterprise', 'timezone', 'phone')}
+            initial = imports.initial_fields(fields, row, extras.get(number, {}))
             checked = schema.validate_card(fields, initial)
             if not checked['can_call']:
                 raise Conflict('contact_ids: не заполнены обязательные поля до звонка')
@@ -226,8 +228,10 @@ class Queue(Editor):
                    dict(scope, settings=json.dumps(params)))
         row = store._run(scope)
         resources.bind(db, row)
+        from .post_call import _put_fields
         for number, values in cards.items():
             card = dict(activity='active', stage=stage, line='queued', action=None, fields=values)
+            _put_fields(card, values)
             data = dict(job_id=key(), contact_id=number, plan_version=1, card=card,
                         basis='initial', due_at=params['starts_at'])
             if attempts._create_job(db, row, params, data, stamp) != 'applied':

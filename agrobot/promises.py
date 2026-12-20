@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 
 from .delivery import (_clock, _convert, _integer, _interval, _utc, calculate_timing,
                        distinct_evidence, evidence_refs, resolve_timezone)
-from .funnel import _CALLBACKS
+from .funnel import _CALLBACKS, promise_stage, spoken_busy
 
 
 def confirmed_revision(revisions):
@@ -27,9 +27,10 @@ def confirmed_revision(revisions):
 
 def build_promise(agreement, delivery, settings, facts, now):
     now = _utc(now, 'now')
-    stage = facts.get('stage')
-    if facts.get('busy') and stage != 'Б5':
-        stage = 'Б4'
+    funnel = facts.get('funnel')
+    card = facts.get('card') or {}
+    busy = spoken_busy(funnel, card, reported=facts.get('busy'), line=facts.get('technical_status'))
+    stage = promise_stage(funnel, facts.get('stage'), busy=busy, card=card, positions=facts.get('positions'))
     base = dict(stage=stage, positions=deepcopy(facts.get('positions', [])))
 
     def review(reason):

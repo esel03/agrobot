@@ -7,14 +7,14 @@ import re
 from .clarification_count import ClarificationEvent, count_clarifications
 from .funnel import preview
 from .question_state import Attempt, Event, Question, State
-from .readback import correction_body
-from .schema import OFFER_FIELDS, SCALAR_TYPES, validate_card
+from .field_values import field_spec, needs_spoken, render_readback, verify_quote
+from .legacy_fields import OFFER_FIELDS, legacy_measurement, verify_legacy_readback
+from .schema import SCALAR_TYPES, _valid_scalar, validate_card, validate_schema
 
 
 _SCOPE = ('campaign_id', 'contact_id', 'attempt_id', 'session_id', 'line_id')
 _LINK = ('question_id', 'response_id', 'generation')
 _BREAKS = {'playback_aborted': 'aborted', 'delivery_unknown': 'delivery_unknown'}
-_KEY_FIELDS = ('price', 'volume', 'amount', 'vat')
 _ASSENT = ('да', 'верно', 'подтверждаю', 'да, верно')
 
 
@@ -118,26 +118,52 @@ def _unit_key(unit):
     return None if unit is None else _normalize(unit)
 
 
-def _measure(field, value, unit):
-    if field == 'vat':
-        if value not in ('включён', 'без НДС'):
-            raise ValueError('Invalid VAT')
-        return r'(?:ндс )?включен|с ндс' if value == 'включён' else 'без ндс'
-    if (type(value) not in (int, float) or value < 0 or not _text(unit)):
-        raise ValueError('Missing quantity or unit')
-    units = {'т': r'(?:т|тонн(?:а|ы|у)?)', 'кг': r'(?:кг|килограмм(?:а|ов)?)'}
-    base = _unit_key(unit)
-    currency = ''
-    if field == 'price':
-        money, _, base = base.partition('/')
-        currencies = {'₽': r'(?:₽|руб\.?|рубль|рубля|рублей)', 'rub': 'rub',
-                      'usd': 'usd', 'eur': 'eur', '$': r'\$', '€': '€'}
-        if money not in currencies:
-            raise ValueError('Missing currency')
-        currency = currencies[money] + r'(?: */ *| за )'
-    if base not in units:
-        raise ValueError('Invalid base unit')
-    return rf'(?P<number>[0-9]+(?: [0-9]{{3}})*(?:[.,][0-9]+)?) *{currency}{units[base]}'
+def _policy(state, event):
+    schema = state.get('schema')
+    table, key = event.get('table_key'), event['field']
+    spec = field_spec(schema, table, key) if schema is not None else None
+    return spec, legacy_measurement(schema, table, key, spec)
+
+
+def _spoken(state, event):
+    spec, legacy = _policy(state, event)
+    return legacy or (spec is not None and needs_spoken(spec))
+
+
+def _literal(state, event, *, readback=False):
+    spec, legacy = _policy(state, event)
+    if legacy:
+        # Legacy measurement/assent pairs have their own bounded grammar.
+        return
+    value, quote = event['value'], event['source']['quote']
+    if spec is None or not ({'question', 'readback', 'unit', 'unit_aliases', 'confirmation',
+                             'branch_values'} & spec.keys() or needs_spoken(spec)):
+        return _verify_scalar(value, quote)
+    if (spec.get('unit') or None) != event['unit']:
+        raise ValueError('Unit does not match the published field')
+    if readback:
+        quote = re.sub(r'^нет,\s+', '', quote.strip(), flags=re.IGNORECASE)
+    verify_quote(spec, value, quote, at=state.get('started_at'), timezone=state.get('timezone'))
+
+
+def _readback_row(state, event):
+    """Rebuild the row as of this delivery if a sibling was later corrected."""
+    table, item = event.get('table_key'), event.get('item_id')
+    row = _row(state, table, item, event['field'], event['kind'], None)[0].copy()
+    for key in row.keys() - {'item_id', event['field']}:
+        path = f'{table}/{item}/{key}' if table is not None else key
+        current = state['facts'].get(path)
+        if current is None:
+            continue
+        for record in reversed([*current.get('history', ()), current]):
+            other = state.get('events', {}).get(record.get('event_id'))
+            if (not other or other['attempt_id'] != event['attempt_id']
+                    or other['base_version'] < event['base_version']):
+                row[key] = record['value']
+                break
+        else:
+            row[key] = None
+    return row
 
 
 def _verify_readback(event, question, index, queue, state):
@@ -157,37 +183,13 @@ def _verify_readback(event, question, index, queue, state):
             binding = _reservation(state, event)
             if not binding or binding['quote'].strip() != evidence:
                 raise ValueError('Different source statement')
-    field = question.field
-    measure = _measure(field, event['value'], event['unit'])
-    label = {'price': 'цена', 'volume': 'объем|доступно', 'amount': 'количество|доступно',
-             'vat': 'ндс'}[field]
-    address = f'(?-i:{re.escape(question.item_id or "")})'
-    prefix = rf'(?:(?:по партии|партия) )?{address}(?:[:,] *| )' if question.item_id else ''
-    body = rf'(?:(?:{label})[: ]+)?(?:{measure})'
-    # Match the entire assertion: neither a substring of a different number,
-    # nor a second value, negation, or question about another field is evidence.
-    readback = rf'{prefix}{body}(?:, (?:верно|правильно))?\?'
-    claim = rf'(?:{prefix})?(?:нет, )?{body}(?: по {address})?[.!]?'
-    checks = ((readback, text), (claim, statement['quote']))
-    if question.question_id in queue.correction_texts:
-        prior = next((a for a in reversed(queue.history[:index]) if not a.is_recap
-                      and a.status in ('aborted', 'delivery_unknown')
-                      and queue.questions[a.question_id].address == question.address), None)
-        if prior and prior.text:
-            corrected = correction_body(field, question.item_id, prior.text, text, statement['quote'],
-                                        card=state['card'], table=question.table_id)
-            if not corrected:
-                raise ValueError('Unverified replacement')
-            checks = ((body, corrected),)
-    for pattern, phrase in checks:
-        normalized = ' '.join(phrase.replace('ё', 'е').replace('Ё', 'Е').split())
-        match = re.fullmatch(pattern, normalized, re.IGNORECASE)
-        if not match:
-            raise ValueError('Unverified value or address')
-        if field != 'vat':
-            number = match['number'].replace(' ', '').replace(',', '.')
-            if Decimal(number) != Decimal(str(event['value'])):
-                raise ValueError('Different quantity')
+    spec, legacy = _policy(state, event)
+    if legacy:
+        return verify_legacy_readback(event, question, index, queue, state)
+    _literal(state, event, readback=True)
+    expected = render_readback(spec, event['value'], _readback_row(state, event))
+    if _normalize(text) != _normalize(expected):
+        raise ValueError('Readback does not match the field, its value or its row')
 
 
 def _row(state, table, item, field, kind, question):
@@ -295,7 +297,7 @@ def _check_answer(state, event, question, answer, index):
         # Distinct addressed fragments of one statement can share its assent,
         # never across fields, tables, independent turns or failed retries.
         previous = state['events'][q['event_id']]
-        if not (event['kind'] == previous['kind'] == 'confirmed' and question.field in _KEY_FIELDS
+        if not (event['kind'] == previous['kind'] == 'confirmed' and _spoken(state, event)
                 and q['table_key'] == question.table_id and q['field'] == question.field
                 and q['item_id'] != question.item_id and _same_fragment(prior, answer)
                 and _distinct_assent_sources(state, previous, event)):
@@ -349,7 +351,7 @@ def _record_question(state, queue, event, address, path):
     candidate = state.get('candidates', {}).get(state['attempt_id'], {}).get(path)
     barrier = candidate['start'] if candidate and event['kind'] == 'confirmed' else 0
     # A first observation can arrive after its own readback. A correction cannot.
-    if barrier and address[2] in _KEY_FIELDS and path not in state['facts']:
+    if barrier and _spoken(state, event) and path not in state['facts']:
         origin = state['events'][candidate['event_id']]
         if candidate.get('initial') and _same_observation(origin, event):
             barrier = 0
@@ -373,7 +375,7 @@ def _record_question(state, queue, event, address, path):
         outcome = 'interrupted'
     else:
         outcome = 'failed' if event['kind'] == 'unknown' else 'answered'
-        if outcome == 'answered' and question.field in _KEY_FIELDS:
+        if outcome == 'answered' and _spoken(state, event):
             _verify_readback(event, question, index, queue, state)
             answer = event['answer']
         else:
@@ -572,9 +574,9 @@ def _confirm_address(state, event, delivery_index):
     question.update(status='resolved', resolved_item_id=event['item_id'], resolved_by=event['event_id'])
 
 
-def _observation(event):
+def _observation(state, event):
     source = event['source']
-    if event['kind'] == 'confirmed' and event['field'] in _KEY_FIELDS:
+    if event['kind'] == 'confirmed' and _spoken(state, event):
         source = dict(statement=source, answer=event['answer'], attempt_id=event['attempt_id'],
                       **{k: event[k] for k in _LINK})
     return dict(event_id=event['event_id'], value=event['value'], unit=event['unit'],
@@ -593,10 +595,18 @@ def _observe(state, event, queue):
     if kind != 'unknown':
         if type(value) not in (str, int, float, bool) or isinstance(value, str) and not value.strip():
             raise ValueError('Invalid value')
-        if field in ('volume', 'amount', 'price') and type(value) not in (int, float):
-            raise ValueError('Expected number')
-        if field in ('shipment', 'product', 'quality', 'company', 'vat') and not _text(value):
-            raise ValueError('Expected text')
+        if 'schema' in state:
+            spec, legacy = _policy(state, event)
+            if (legacy or needs_spoken(spec) or spec.keys() & {'confirmation', 'question', 'branch_values'}
+                    ) and not _valid_scalar(spec, value):
+                raise ValueError('Value does not match the published field')
+            if kind == 'confirmed' and spec.get('unit') and spec['unit'] != unit:
+                raise ValueError('Unit does not match the published field')
+        else:
+            if field in ('volume', 'amount', 'price') and type(value) not in (int, float):
+                raise ValueError('Expected number')
+            if field in ('shipment', 'product', 'quality', 'company', 'vat') and not _text(value):
+                raise ValueError('Expected text')
     if kind == 'reference':
         if type(source) is not dict or not _text(source.get('tool_call_id')):
             raise ValueError('Missing tool source')
@@ -644,13 +654,13 @@ def _observe(state, event, queue):
             candidates = state.setdefault('candidates', {}).setdefault(state['attempt_id'], {})
             candidates[path] = dict(start=start, event_id=event['event_id'], initial=current is None)
         return
-    if kind == 'confirmed' and not linked and field not in _KEY_FIELDS and bound:
+    if kind == 'confirmed' and not linked and not _spoken(state, event) and bound:
         raise ValueError('Statement already confirmed')
     delivery_index = None
     if linked:
         delivery_index = _record_question(state, queue, event, address, path)
     elif (path is None or reason in _BREAKS or reason == 'unknown_answer'
-          or kind == 'confirmed' and field in _KEY_FIELDS):
+          or kind == 'confirmed' and _spoken(state, event)):
         raise ValueError('Delivery required')
     if path is None:
         return  # The outcome belongs to the address question, not a row.
@@ -658,7 +668,7 @@ def _observe(state, event, queue):
     if kind == 'confirmed':
         if item is not None:
             _confirm_address(state, event, delivery_index)
-        if field in _KEY_FIELDS:
+        if _spoken(state, event):
             if (previous and previous['confirmation'] == 'confirmed'
                     and previous['source'].get('attempt_id') == state['attempt_id']):
                 old = previous['source']['statement']
@@ -666,7 +676,7 @@ def _observe(state, event, queue):
                 if not revised and source['time_ms'] <= previous['source']['answer']['time_ms']:
                     raise ValueError('Obsolete correction')
         else:
-            _verify_scalar(value, source['quote'])
+            _literal(state, event)
     count = _counts(state).get(path)
     failures = count.count if count else 0
     late = kind == 'unknown' and delivery_index is not None and any(
@@ -682,7 +692,7 @@ def _observe(state, event, queue):
         history = previous.pop('history', [])
         history.append(previous)
     row[field] = value
-    state['facts'][path] = dict(_observation(event), clarifications=failures, history=history)
+    state['facts'][path] = dict(_observation(state, event), clarifications=failures, history=history)
 
 
 def _session_snapshot(state, questions):
@@ -725,6 +735,8 @@ def apply_fact(state, event, *, questions):
     result = deepcopy(state)
     event = deepcopy(event)
     _restore_address_questions(result, snapshot.state)
+    if 'schema' in result:
+        validate_schema(result['schema'])
     _observe(result, event, snapshot.state)
     result.setdefault('events', {})[key] = event
     # Journal a replay under its own ID without invalidating a versioned readback.
@@ -759,7 +771,7 @@ def _check_questions(state, queue):
         outcome = ('interrupted' if status != 'processed' else
                    'failed' if event['kind'] == 'unknown' else 'answered')
         answer = None if outcome == 'interrupted' else event['source']
-        if outcome == 'answered' and event['field'] in _KEY_FIELDS:
+        if outcome == 'answered' and _spoken(state, event):
             answer = event['answer']
         if (delivery.is_recap or not _natural(q['generation']) or index in linked
                 or q['answer'] != answer or event['event_id'] != q['event_id']
@@ -773,7 +785,7 @@ def _check_questions(state, queue):
         if outcome == 'answered':
             if delivery.card_version is not None and delivery.card_version != event['base_version']:
                 raise ValueError('Card changed after commit')
-            if question.field in _KEY_FIELDS:
+            if _spoken(state, event):
                 _verify_readback(event, question, index, queue, state)
         linked.add(index)
         deliveries.add(q['event_id'])
@@ -782,8 +794,11 @@ def _check_questions(state, queue):
 
 def observed_changes(state, queue, schema, base_version):
     """Только принятые apply_fact версии полей этой попытки, без значений черновика."""
-    deliveries = _check_questions(state, queue)
+    validate_schema(schema)
+    if 'schema' in state and state['schema'] != schema:
+        raise ValueError('Different publication pinned to captured facts')
     state = dict(state, schema=schema)
+    deliveries = _check_questions(state, queue)
     fields = {(None, f['key']): f for f in schema['fields'] if f['type'] != 'array<object>'}
     fields.update({(t['key'], f['key']): f for t in schema['fields'] for f in t.get('fields', ())})
     for path, current in state['facts'].items():
@@ -806,16 +821,17 @@ def observed_changes(state, queue, schema, base_version):
                 _speech(event['source'])
             if kind == 'confirmed':
                 spec = fields[table, field]
-                validate_card(dict(fields=[spec]), {field: event['value']})
+                if not _valid_scalar(spec, event['value']):
+                    raise ValueError('Value does not match the published field')
                 if spec.get('unit') and spec['unit'] != event['unit']:
                     raise ValueError('Unit does not match the published field')
-                if field in _KEY_FIELDS and event['event_id'] not in deliveries:
+                if _spoken(state, event) and event['event_id'] not in deliveries:
                     raise ValueError('Missing readback')
-                if field not in _KEY_FIELDS:
-                    _verify_scalar(event['value'], event['source']['quote'])
+                if not _spoken(state, event):
+                    _literal(state, event)
             elif event['value'] is not None or not _text(event.get('reason')):
                 raise ValueError('Expected null and reason')
-            fact = _observation(event)
+            fact = _observation(state, event)
             if json.dumps(fact, sort_keys=True) != json.dumps({k: record[k] for k in fact}, sort_keys=True):
                 raise ValueError('Fact and observation disagree')
             changes.append(dict(fact, clarifications=record['clarifications']))

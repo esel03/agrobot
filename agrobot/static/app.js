@@ -48,7 +48,7 @@ const tags = {
   string:'Текст',number:'Число',enum:'Список',boolean:'Да или нет',datetime:'Дата и время','array<object>':'Таблица позиций',
   offer:'Предложение', retry_busy:'Повтор при занятости', retry_no_answer:'Повтор при недозвоне'
 };
-const word = v => Object.hasOwn(tags,v) ? tags[v] : v;
+const word = v => v==='catalogue'?'Поиск в справочниках':Object.hasOwn(tags,v) ? tags[v] : v;
 const stage = v => pill(word(v ?? '—'),['failed','blocked','error','overdue','do_not_call','refused_do_not_call'].includes(v)?'red':
   ['active','running','completed','accepted','answered','ready','applied','published'].includes(v)?'green':'');
 const query = new URLSearchParams(location.search);
@@ -59,7 +59,7 @@ const S = {tree:null, page:[0,1,2,3].includes(Number(query.get('screen'))-1)?Num
   manager:null,c:null,p:null,tab:'dialogue',queue:null,dirty:false,run:'',filters:{},mode:'board',
   rows:[],refusals:[],attempts:[],selected:[],docs:[],example:null,checked:new Set(),scope:'campaign'};
 const campaign = suffix => `/campaigns/${enc(S.c.id)}${suffix}`;
-const tpl = k => k==='rental'?'Прокат':k==='agro'?'Агро':k;
+const tpl = k => k==='blank'?'С чистого листа':k==='rental'?'Прокат':k==='agro'?'Агро':k;
 const list = x => Array.isArray(x)?x:[];
 const names = {
   stock:'Свободно сейчас',catalog_id:'Каталог',link:'Ссылка',request_id:'Запрос',category:'Категория',basis_label:'Условия поставки',commercial:'Коммерческий источник',crop:'Культура',price:'Цена',document_id:'Документ',locator:'Строка источника',
@@ -184,7 +184,7 @@ function priceContext(p){
 }
 const currentPriceGrant=()=>priceGrant&&priceContext(priceGrant)&&Date.parse(priceGrant.expires_at)>Date.now();
 function priceStatus(){
-  if(!S.tree.studio?.llm||!S.tree.studio?.tts||S.c?.template!=='agro')return '';
+  if(!S.tree.studio?.llm||!S.tree.studio?.tts||S.c?.blocks.dialogue.collect||S.c?.template!=='agro')return '';
   const c=S.c;
   const note=!c.published_source_id?'В сценарии укажите источник цен и опубликуйте кампанию.':
     c.published_knowledge_version!==c.knowledge_version?'База знаний изменилась. Опубликуйте кампанию повторно.':'';
@@ -268,7 +268,7 @@ async function previewPrices(){
 }
 
 
-const stockMode=()=>S.tree?.studio?.stock===true&&S.c?.template==='rental';
+const stockMode=()=>!S.c?.blocks.dialogue.collect&&S.tree?.studio?.stock===true&&S.c?.template==='rental';
 const stockReady=()=>stockMode()&&S.c.stock_ready===true&&!!S.c.stock_catalog_id&&!!S.c.published_version;
 function rentalControl(){
   return S.rental?'<p class="hint">Карточка собирается из реплик. Чтобы начать заново, очистите диалог.</p>':
@@ -491,12 +491,25 @@ async function switchRehearsal(){
   $('#rehearsal').scrollIntoView({block:'nearest'});
   $('#dialogue-form textarea').focus({preventScroll:true});
 }
+function collectionCard(c) {
+  if(!c)return '';
+  const latest=c.history.map((h,i)=>[h,i]).filter(([h,i])=>!c.history.slice(i+1).some(x=>JSON.stringify(x.address)===JSON.stringify(h.address)));
+  return `<section class="entry" id="collection-card"><h3>Карточка разговора · ${esc(c.stage)}</h3>
+    ${details(c.card)}${c.pending?'<p>Ожидает устной сверки</p>'+details(c.pending):''}
+    ${c.status==='manager_review'?'<p>Требуется проверка менеджера</p>':''}
+    ${c.status==='refused'?'<p>Дальнейшие звонки запрещены</p>':''}
+    ${c.sources.length?'<h3>Данные из источников</h3>'+details(c.sources):''}
+    ${c.selected?'<h3>Выбранный вариант</h3>'+details(c.selected):''}
+    <details><summary>История и решение</summary>${details(c.history)}${details(c.decision)}</details>
+    ${latest.length&&!['refused','manager_review'].includes(c.status)?select('Исправить значение','correction',[['','Продолжить разговор'],...latest.map(([h,i])=>[String(i),h.address.filter(Boolean).join(' / ')+' · '+h.value])]):''}
+    </section>`;
+}
 function conversation(){
   return S.history.map((turn,i)=>`<article class="turn">
     <p><strong>Вы · </strong>${esc(turn.user)}</p><p><strong>${esc(S.manager.name)} · </strong>${esc(turn.assistant)}</p>
     <small>${esc(turn.model)} · Публикация ${esc(turn.config_version)} · Профиль ${esc(turn.manager_version)}</small>
-    ${scenarioSource(turn)}
-    ${S.tree.studio?.tts&&(!list(turn.references).length||i===S.history.length-1)?button('speak-answer','Прослушать ответ','wave',i,'small') : ''}
+    ${scenarioSource(turn)}${i===S.history.length-1?collectionCard(turn.collection):''}
+    ${S.tree.studio?.tts&&turn.assistant.length<=300&&(!turn.collection?.sources?.length||i===S.history.length-1)&&(!list(turn.references).length||i===S.history.length-1)?button('speak-answer','Прослушать ответ','wave',i,'small') : ''}
     ${list(turn.warnings).length?`<h3>Предупреждения</h3>${details(turn.warnings)}`:''}
     ${list(turn.references).length||list(turn.items).length?`<details><summary>Позиции и источники</summary>${list(turn.references).length?(turn.references[0].kind==='stock'?stockReceipt(turn.references):priceRows(turn.references)):''}${details(turn.items)}${details(turn.references)}</details>`:''}
     </article>`).join('');
@@ -514,6 +527,7 @@ function dialoguePanel(){
     <p class="hint">Введите реплику${studio.asr?' или распознайте запись WAV':''}. ${studio.tts?'Под ответом появится кнопка «Прослушать ответ».':'Синтез речи отключён.'}</p>
     ${studio.llm?scenarioMode():''}
     <div id="price-status" aria-live="polite">${S.rehearsal?'':priceStatus()}</div>
+    ${S.c.blocks.dialogue.collect?'<p class="hint">Начните со слова «Здравствуйте». Ответьте на вопрос или выберите поле карточки для исправления. Для новой строки ответьте «да», для завершения таблицы — «нет».</p>':''}
     <div id="conversation" aria-live="polite">${conversation()}</div>
     ${!S.rehearsal&&stockReady()?'<section id="rental-card" aria-live="polite">'+rentalCard()+'</section>':''}${audio}
     <div id="recognized"></div>${ask}<div role="status" id="studio-status"></div><div id="preview-audio"></div></div>`,
@@ -540,7 +554,10 @@ async function previewVoice(text,turn){
     releasePreview(); $('#preview-audio').replaceChildren();
     const context=turn?{campaign_id:S.c.id,config_version:turn.config_version,manager_version:turn.manager_version}:{};
     let result;
-    if(stock){
+    if(turn?.collection?.sources?.length){
+      result=await api(campaign('/collection/voice'),'POST',{request_id:turn.request_id,collection_id:turn.collection.session_id,
+          collection_version:turn.collection.version,config_version:turn.config_version},true,AbortSignal.timeout(60000));
+    }else if(stock){
       result=await api(campaign('/stock/voice'),'POST',{request_id:turn.request_id},true,AbortSignal.timeout(60000));
       checkStock(priced,turn===S.history.at(-1));
     }else if(priced.length){
@@ -599,11 +616,14 @@ async function sendTurn(text){
   const request_id=uuid(),turn=currentTurn={request_id,discard:false,controller:new AbortController()};
   const cancel=$('[data-act=cancel-dialogue]');
   cancel.hidden=false;cancel.disabled=false;
-  const data={text:text.trim(),config_version:S.c.published_version,request_id,
+  const record=S.history.at(-1)?.collection, change=$('#collection-card select[name=correction]')?.value;
+  const data={text:text.trim(),config_version:record?.config_version??S.c.published_version,request_id,
+    ...(record?{collection_id:record.session_id,collection_version:record.version}:{}),
+    ...(change?{correction:record.history[Number(change)].address}:{}),
     ...(S.rehearsal?{rehearsal:true,manager_version:S.c.published_manager_version}:{}),
     ...(approval?{price_approval:approval.price_approval}:{}),...(checkStockNow?{check_stock:true}:{}),
     ...(S.rental?{rental_session:S.rental.session_id,rental_version:S.rental.version}:track?{rental_session:'new'}:{}),
-    history:S.history.slice(-3).map(({user,assistant})=>({user,assistant}))};
+    history:record?[]:S.history.slice(-3).map(({user,assistant})=>({user,assistant}))};
   try{
     await studioTask('Менеджер готовит ответ…',async()=>{
       const answer=await api(campaign('/dialogue'),'POST',data,false,
@@ -791,7 +811,7 @@ function initPairs() {
   for(const key of ['branches','objections'])S.pairs['c.blocks.dialogue.'+key]=Object.entries(S.c.blocks.dialogue[key]||{});
   S.c.blocks.actions.tools.forEach((t,i)=>{
     if(!('id' in t))return;
-    for(const key of ['params','result_paths'])S.pairs[`c.blocks.actions.tools.${i}.${key}`]=Object.entries(t[key]);
+    for(const key of pairKeys(t))S.pairs[`c.blocks.actions.tools.${i}.${key}`]=Object.entries(get(`c.blocks.actions.tools.${i}.${key}`)||{});
   });
 }
 function applyPairs(){
@@ -822,11 +842,17 @@ function configuration(){
     dialogue:()=> panel('Задача кампании',grid(field('c.name','Название кампании')+field(d+'role','Роль менеджера')+
       field(d+'goal','Цель разговора','area',[],'','wide')+field(d+'script','Сценарий разговора','area',[],'','wide')+
       field(d+'knowledge_base','Справка для этой кампании','area',[],'','wide')+
+      field(d+'collect','Вести диалог по полям карточки','check',[],S.c.template==='blank'?'disabled':'')+
+      '<p class="hint">В этом режиме менеджер задаёт вопросы по порядку полей. Проверка справочников доступна по разрешённым инструментам чтения.</p>'+
       (S.c.template==='agro'?field(d+'source_id','Название источника цен в базе знаний','text',[],'required')+
         '<p class="hint">Укажите точное название коммерческого CSV. После сохранения базы и публикации кампании откройте «Проверка» и подтвердите прайс.</p>':'')),
       `Профиль ${S.manager.name} · версия ${S.c.manager_version} · голос ${S.p.voice}`,
       '<div class="profile-group">'+button('manager','Открыть профиль','team',S.manager.id,'flat small')+
         button('reassign','Сменить менеджера','','','small')+'</div>')+
+      ((list(S.c.previous_versions).length||S.c.template==='agro')?panel('Версии и перенос',
+        '<div class="actions">'+list(S.c.previous_versions).map(v=>button('restore-draft','Версия '+v,'',v,'small')).join('')+
+        (S.c.template==='agro'?button('restore-draft','Обновить старую схему Агро','','agro-migration','small'):'')+'</div>',
+        'Создаётся черновик с прежними настройками кампании и её справочниками. Профиль, права и текущие разговоры сохраняются. Для применения потребуется публикация.'):'')+
       pairsView(d+'branches','Ветки разговора','Условие','Что сказать')+pairsView(d+'objections','Возражения','Возражение','Ответ'),
     schema:()=>panel('Структура карточки',schemaFields('c.blocks.schema.fields'),
       'Каждому полю можно задать независимые требования. Ключ связывает поле с правилами. Для нескольких позиций выберите «Таблица позиций».',
@@ -835,13 +861,23 @@ function configuration(){
   };
   return tabs(edits,S.tab,'tab') + views[S.tab]();
 }
+function speechFields(p,f) {
+  const spoken=f.confirmation?f.confirmation==='spoken':['number','datetime'].includes(f.type);
+  return `<details class="speech-settings"><summary>Вопрос и устная сверка</summary>${grid(
+    field(p+'.question','Вопрос менеджера','text',[],'placeholder="По умолчанию используется подпись поля"','wide')+
+    field(p+'.confirmation','Сверка ответа','select',[['','По типу поля'],['spoken','Повторить и дождаться ответа'],['none','Без повтора']])+
+    (f.type==='number'?field(p+'.unit_aliases','Варианты единицы через запятую','list'):'')+
+    (f.type==='string'?field(p+'.branch_values','Допустимые значения для ветвления','list'):'')+
+    (spoken?field(p+'.readback','Текст сверки','text',[],'placeholder="{label} {value} {unit}, верно?"','wide'):'')
+  )}<p class="hint">В тексте сверки используйте {value}, {label}, {unit} и ключи полей той же строки в фигурных скобках. Для числа с единицей собеседник должен произнести её.</p></details>`;
+}
 function schemaFields(path,child=false) {
   return get(path).map((f,i)=>{
     const p=`${path}.${i}`, table=f.type==='array<object>';
     return `<article class="entry"><div class="row"><strong class="ordinal">${child?'Колонка':'Поле'} ${i+1}</strong>
       ${remove('delete-field',p)}</div>${grid(field(p+'.label','Подпись')+field(p+'.key','Ключ')+
       field(p+'.type','Тип','select',child?scalar:fieldTypes)+(table?'':field(p+'.unit','Единица измерения')))} 
-      ${f.type==='enum'?field(p+'.options','Варианты через запятую','list'):''}
+      ${f.type==='enum'?field(p+'.options','Варианты через запятую','list'):''}${table?'':speechFields(p,f)}
       <div class="checks">${field(p+'.required_before_call','До звонка','check')+
       field(p+'.ask_in_call','Выяснить в разговоре','check')+field(p+'.required_for_completion','Для полного результата','check')}</div>
       ${table?`<div class="nested">${schemaFields(p+'.fields',true)}${button('add-field','Добавить колонку','plus',p+'.fields','small')}</div>`:''}</article>`;
@@ -880,12 +916,36 @@ function rulesView(){
     panel('Маршруты отказа',grid(Object.entries(routes).map(([k,r])=>
       `<div><h3>${esc(word(k))}</h3><p>${esc(r.scope==='owner'?'Запрет для всего владельца':'Только для этой кампании')}</p>`+
       field(p+'refusal_routes.'+k+'.rule_id','Правило')+(k==='non_target'?field(p+'refusal_routes.non_target.stage','Этап','select',f.stages):'')+'</div>').join(''))+
-      (f.busy_rule_id!==undefined?field(p+'busy_rule_id','Правило при занятости','select',f.rules.filter(r=>r.when.op==='eq').map(r=>r.rule_id)):'')+
+      field(p+'busy_rule_id','Правило при занятости','select',[['','Сохранить текущий этап'],...list(f.rules).filter(r=>r.when.op==='eq').map(r=>r.rule_id)])+
+      field(p+'positions_field','Таблица позиций','select',[['','Не выбрана'],...S.c.blocks.schema.fields.filter(x=>x.type==='array<object>').map(x=>x.key)])+
       (!Object.keys(routes).length?'<p>Маршруты не заданы.</p>':''));
+}
+function pairKeys(t){
+  return [...(t.kind==='knowledge'?[]:['params','result_paths']),...(t.lookup?['lookup.match','lookup.speak','lookup.types']:[])];
+}
+function lookupView(t,p,i) {
+  if(t.mode!=='read')return '';
+  if(!t.lookup)return button('lookup-on','Настроить поиск по полям','plus',i,'small');
+  const scope=p+'.lookup.';
+  return panel('Поиск по составному ключу',
+    (t.kind==='knowledge'?field(scope+'source_id','Название коммерческого CSV в базе знаний'):button('lookup-off','Отключить сопоставление','',i,'flat small'))+
+    field(scope+'table','Таблица входных данных','select',[['','Поля карточки'],...S.c.blocks.schema.fields.filter(f=>f.type==='array<object>').map(f=>[f.key,f.label||f.key])])+
+    (t.lookup.table?field(scope+'columns','Ключи входов из каждой строки через запятую','list'):'')+
+    pairsView(scope+'match','Как найти строку','Ключ входного поля','Колонка в источнике')+
+    pairsView(scope+'speak','Что разрешено произнести','Колонка в источнике','Подпись и единица')+
+    pairsView(scope+'types','Типы озвучиваемых значений','Колонка в источнике','string, number, boolean или datetime')+
+    field(scope+'option_id','Колонка с ID варианта (для нескольких результатов)')+
+    (t.lookup.time?grid(field(scope+'time.date','Ключ даты')+field(scope+'time.timezone','Ключ часового пояса')+
+     field(scope+'time.start','Колонка начала интервала'))+button('time-off','Убрать расписание','',i,'flat small'):
+     button('time-on','Проверять дату и часовой пояс','plus',i,'small')),
+    'Используются все указанные ключи. Для одиночного результата неоднозначная выдача требует уточнения.');
 }
 function toolsView(){
   return stockPanel()+panel('Интеграции',S.c.blocks.actions.tools.map((t,i)=>{
     const p='c.blocks.actions.tools.'+i, write=t.mode==='write';
+    if(t.kind==='knowledge')return `<article class="entry"><div class="row"><h3>Чтение справочника</h3>${remove('delete-tool',i)}</div>`+
+      grid(field(p+'.id','Код инструмента')+field(p+'.skill','Навык менеджера','select',S.p.skills.map(k=>[k,word(k)]))+
+        field(p+'.inputs','Входные ключи через запятую','list'))+lookupView(t,p,i)+'</article>';
     if(stockMode()&&S.c.stock_catalog_id&&t.id==='stock_read')return '<article class="entry"><h3>Проверка наличия</h3><p>Локальный каталог · REST · только чтение. Перед озвучиванием менеджер повторно сверяет остаток.</p></article>';
     if(!('id' in t))return `<article class="entry"><div class="row"><div><h3>Навык · ${esc(word(t.skill))}</h3>
       <p>Доступ разрешён в профиле. Адрес REST API не настроен.</p></div>${remove('delete-tool',i)}</div></article>`;
@@ -903,9 +963,9 @@ function toolsView(){
       field(p+'.consent_required','Требуется согласие','check',[],write?'disabled':''))+
       pairsView(p+'.params','Параметры запроса','Параметр','Ключ входных данных')+
       pairsView(p+'.result_paths','Пути ответа','Поле','Путь через точку')+
-      (t.verification?`<details><summary>Сверка записей</summary>${details(t.verification)}</details>`:'')+'</article>';
+      lookupView(t,p,i)+(t.verification?`<details><summary>Сверка записей</summary>${details(t.verification)}</details>`:'')+'</article>';
   }).join('')||empty('Нет подключённых инструментов','Добавьте REST API или Webhook.'),
-  'Вводите только ссылку на секрет. Проверка настроек не отправляет запросов.',add('add-tool','Добавить инструмент'));
+  'Вводите только ссылку на секрет. Проверка настроек не отправляет запросов.',add('add-tool','Добавить инструмент')+button('add-knowledge-tool','Подключить CSV','plus','','small'));
 }
 function knowledgeView() {
   return panel('Документы кампании',S.docs.map((doc,i)=>{
@@ -1006,7 +1066,7 @@ function queueView(){
       ${button('start','Начать запуск','phone','','primary')}</div>`+
       table(['','Предприятие','Телефон','Часовой пояс','Ограничение'],contacts.map(c=>[
         `<input type="checkbox" aria-label="Выбрать ${esc(c.phone)}" data-contact="${esc(c.contact_id)}"
-          ${S.checked.has(c.contact_id)?'checked':''} ${c.blocked?'disabled':''}>`,esc(c.enterprise||'—'),`<span class="phone-number">${esc(c.phone)}</span>`,
+          ${S.checked.has(c.contact_id)?'checked':''} ${c.blocked?'disabled':''}>`,esc(c.enterprise||'—')+(c.fields&&Object.keys(c.fields).length?details(c.fields):''),`<span class="phone-number">${esc(c.phone)}</span>`,
         esc(c.timezone||'По кампании'),c.active_run_id?button('active-run','Уже в работе','',c.active_run_id,'flat small'):c.blocked?stage('blocked'):'—'])):
       empty('Контактов пока нет','Загрузите CSV или вставьте таблицу из буфера обмена.','', 'team'),
     `Записей в базе: ${contacts.length}. Перед запуском выберите получателей.`,button('import','Импорт контактов','plus','','small'));
@@ -1032,19 +1092,26 @@ function queueView(){
 }
 function importBox(){
   const old=S.importDraft||{};
+  const extras=(S.c.published_version?S.c.published_fields:S.c.blocks.schema.fields)
+    .filter(f=>!['phone','enterprise','timezone'].includes(f.key)&&f.type!=='array<object>');
   dialog('Импорт контактов',`<p>CSV разделяется запятыми, вставленная таблица — табуляцией. Первая строка содержит заголовки.</p>
     ${grid(select('Источник','source',[['csv','CSV'],['paste','Вставка таблицы']],old.source)+
       box('Файл в UTF-8','<input type="file" id="contact-file" accept=".csv,.tsv,.txt">'))}
     ${box('Таблица','<textarea name="text" rows="6" required>'+esc(old.text)+'</textarea>')}
     <h3>Названия колонок в таблице</h3>${grid(input('Телефон','phone',old.phone??'phone','text','required')+
-      input('Предприятие','enterprise',old.enterprise)+input('Часовой пояс','timezone',old.timezone),'three')}`,
+      input('Предприятие','enterprise',old.enterprise)+input('Часовой пояс','timezone',old.timezone)+
+      extras.map((f,i)=>input((f.label||f.key)+(f.required_before_call?' · обязательно':''),'x'+i,old['x'+i]||'')).join(''),'three')}`,
     'Проверить строки',async data=>{
       const values=S.importDraft=Object.fromEntries(data);
       const mapping=Object.fromEntries(['phone','enterprise','timezone'].filter(k=>values[k].trim()).map(k=>[k,values[k].trim()]));
+      for(const [i,f] of extras.entries()){
+        const col=values['x'+i]?.trim();
+        if(col)Object.defineProperty(mapping,f.key,{value:col,enumerable:true});
+      }
       const preview=await api(campaign('/import/preview'),'POST',{source:values.source,text:values.text,mapping});
       dialog('Проверка контактов',`<p>Принято: ${esc(preview.accepted)} · Дубли: ${esc(preview.duplicates)} · Ошибки: ${esc(preview.errors)}</p>`+
         table(['Строка','Телефон','Предприятие','Статус','Замечания'],preview.rows.map(r=>[esc(r.row_number),`<span class="phone-number">${esc(r.phone)}</span>`,
-        esc(r.enterprise),stage(r.status),Object.keys(r.errors).length?details(r.errors):'—']))+button('import','Исправить таблицу'),
+        esc(r.enterprise)+(r.fields?details(r.fields):''),stage(r.status),Object.keys(r.errors).length?details(r.errors):'—']))+button('import','Исправить таблицу'),
         preview.accepted?'Подтвердить импорт':'',async()=>{
           const receipt=await api(campaign('/import'),'POST',{import_id:preview.import_id});
           S.importDraft=null;S.tab='contacts';S.checked=new Set(list(receipt.contact_ids));
@@ -1521,6 +1588,7 @@ async function goTab(tab) {
   S.tab=tab;render();
 }
 function templateSummary(template){
+  if(template==='blank')return '<span class="kicker">С чистого листа</span><p>Создайте свои поля, вопросы и правила. Доступ к справочникам выдаётся в профиле. Укажите его перед добавлением источника.</p>';
   const rental=template==='rental';
   return `<span class="kicker">${rental?'Прокат оборудования':'Закупка сельхозпродукции'}</span>
     <p>${rental?'Отдельные строки для каждой единицы техники. Уточните модель, срок аренды, дату выдачи и доставку.':'По каждой партии можно уточнить культуру, объём, цену, НДС, качество и условия отгрузки.'}</p>
@@ -1528,7 +1596,7 @@ function templateSummary(template){
 }
 function templates(){
   dialog('Библиотека шаблонов',`<p>Создайте менеджера по отраслевому шаблону. В его профиле добавьте кампанию и настройте её под свою задачу.</p>
-    <div class="template-options">${['agro','rental'].map(k=>`<article>${templateSummary(k)}${button('template-new','Выбрать «'+tpl(k)+'»','plus',k,'small')}</article>`).join('')}</div>
+    <div class="template-options">${['agro','rental','blank'].map(k=>`<article>${templateSummary(k)}${button('template-new','Выбрать «'+tpl(k)+'»','plus',k,'small')}</article>`).join('')}</div>
     <p class="hint">В существующем профиле выберите «Новая кампания», чтобы добавить сценарий другой отрасли. Проверьте права менеджера до публикации.</p>`);
 }
 function createDialog(mid,chosen){
@@ -1536,10 +1604,10 @@ function createDialog(mid,chosen){
   if(!canLeave())return;
   const isManager=!mid,command_id=uuid();
   const m=S.tree.managers.find(x=>x.id===mid);
-  const initial=chosen||m?.campaigns.at(-1)?.template||(m?.profile.skills.includes('availability')?'rental':'agro');
+  const initial=chosen||m?.campaigns.at(-1)?.template||(m&&!m.profile.skills.length?'blank':m?.profile.skills.includes('availability')?'rental':'agro');
   dialog(isManager?'Новый ИИ-менеджер':'Новая кампания',
     (m?`<p>Менеджер · ${esc(m.name)}</p>`:'')+input(isManager?'Имя менеджера':'Название кампании','name','','text','required maxlength="120" autofocus')+
-    select('Отрасль','template',[['agro','Агро · закупка продукции'],['rental','Прокат · аренда оборудования']],
+    select('Отрасль','template',[['agro','Агро · закупка продукции'],['rental','Прокат · аренда оборудования'],['blank','С чистого листа']],
       initial)+`<div id="template-preview" aria-live="polite">${templateSummary(initial)}</div>`+
     '<p class="hint">Поля и правила можно менять в черновике. Другие кампании сохранят свои настройки и историю.</p>',
     isManager?'Создать менеджера':'Создать кампанию',async data=>{
@@ -1673,7 +1741,7 @@ function deleteTool(i){
   S.pairs=Object.fromEntries(Object.entries(old).filter(([k])=>!k.startsWith('c.blocks.actions.tools.')));
   S.c.blocks.actions.tools.forEach((tool,n)=>{
     if(!("id" in tool))return;
-    for(const key of ['params','result_paths'])S.pairs[`c.blocks.actions.tools.${n}.${key}`]=old[`c.blocks.actions.tools.${n>=i?n+1:n}.${key}`];
+    for(const key of pairKeys(tool))S.pairs[`c.blocks.actions.tools.${n}.${key}`]=old[`c.blocks.actions.tools.${n>=i?n+1:n}.${key}`];
   });
   editView();
 }
@@ -1732,12 +1800,26 @@ function changeData(input) {
   if(path.endsWith('.when.value')&&['true','false'].includes(val)
       && allFields().find(([k])=>k===parent.field)?.[1].type==='boolean')set(path,val==='true');
   else set(path,val);
-  if(path.endsWith('.type')){
+  if(['question','readback','unit_aliases','branch_values','confirmation','busy_rule_id','positions_field','option_id'].includes(path.split('.').at(-1))&&(!val||!val.length))delete parent[path.split('.').at(-1)];
+  if(path.endsWith('.lookup.table')){
+    if(!val){delete parent.table;delete parent.columns;}else parent.columns??=[];
+    render();
+  }else if(path.endsWith('.confirmation')){
+    if(val==='none')delete parent.readback;
+    render();
+  }else if(path.endsWith('.type')){
+    if(val!=='number')delete parent.unit_aliases;
+    if(val!=='string')delete parent.branch_values;
+    if(val==='array<object>')for(const k of ['question','confirmation','unit','readback'])delete parent[k];
     if(val==='enum')parent.options??=[];else delete parent.options;
     if(val==='array<object>')parent.fields??=[];else delete parent.fields;
     render();
   }else if(path.endsWith('.mode')){
     const write=val==='write';
+    if(write&&parent.lookup){
+      delete parent.lookup;
+      for(const name of Object.keys(S.pairs))if(name.startsWith(path.slice(0,-5)+'.lookup.'))delete S.pairs[name];
+    }
     Object.assign(parent,{method:write?'POST':'GET',consent_required:write,idempotency_header:write?'Idempotency-Key':null,retry_policy:'none'});
     const values=S.pairs[path.slice(0,-5)+'.result_paths'];
     if(write&&!values.some(v=>v[0]==='external_id'))values.push(['external_id','']);
@@ -1779,6 +1861,13 @@ async function handle(act,id) {
     case 'template-new':return createDialog(undefined,id);
     case 'new-manager':return createDialog();
     case 'new-campaign':return createDialog(id);
+    case 'restore-draft':{
+      if(S.dirty)throw Error('Сначала сохраните черновик.');
+      if(!confirm(id==='agro-migration'?'Дополнить черновик полями сверки прежнего шаблона?':'Заменить черновик и справочники кампании выбранной версией?'))return;
+      await api(campaign('/restore-draft'),'POST',{version:S.c.version,knowledge_version:S.c.knowledge_version,
+        target:id==='agro-migration'?id:Number(id)});
+      await sameCampaign();flash('Черновик подготовлен. Проверьте и опубликуйте его.');return;
+    }
     case 'save':return save();
     case 'publish':return publish();
     case 'reassign':return reassign();
@@ -1803,6 +1892,27 @@ async function handle(act,id) {
     }
     case 'add-rule':return addRule(id);
     case 'add-tool':return addTool();
+    case 'add-knowledge-tool':{
+      const index=S.c.blocks.actions.tools.length;
+      S.c.blocks.actions.tools.push({id:'',skill:S.p.skills[0]||'',kind:'knowledge',mode:'read',inputs:[],
+        lookup:{source_id:'',match:{},speak:{},types:{}}});
+      for(const k of ['match','speak','types'])S.pairs[`c.blocks.actions.tools.${index}.lookup.${k}`]=[];
+      return editView('c.blocks.actions.tools.'+index+'.id');
+    }
+    case 'lookup-on':case 'lookup-off':{
+      const t=S.c.blocks.actions.tools[id];
+      if(act==='lookup-on')t.lookup={match:{},speak:{},types:{}};else delete t.lookup;
+      for(const k of ['match','speak','types']){
+        const path=`c.blocks.actions.tools.${id}.lookup.${k}`;
+        if(t.lookup)S.pairs[path]=[];else delete S.pairs[path];
+      }
+      return editView();
+    }
+    case 'time-on':case 'time-off':{
+      const lookup=S.c.blocks.actions.tools[id].lookup;
+      if(act==='time-on')lookup.time={date:'',timezone:'',start:''};else delete lookup.time;
+      return editView();
+    }
     case 'delete-tool':return deleteTool(Number(id));
     case 'add-doc':S.docs.push({id:'',format:'md',content:'',commercial:false});return editView('docs.'+(S.docs.length-1)+'.id');
     case 'sample-add':case 'sample-delete':{

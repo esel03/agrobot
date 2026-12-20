@@ -1,7 +1,6 @@
 """Подготовка плана между резервированием и допуском к набору."""
 
 import json
-import re
 from copy import deepcopy
 from uuid import uuid4
 
@@ -12,18 +11,15 @@ from .storage import begin_write
 
 
 _SCOPE = {'owner_id', 'campaign_id', 'run_id'}
-_LABELS = dict(lot='партию', volume='доступный объём', price='цену', unit='единицу цены',
-               vat='условия НДС', quality='характеристики', shipment='условия отгрузки')
-_TERMS = set('''пшеница ячмень кукуруза рожь овес овёс соя подсолнечник зерно масло сахар картофель
-горох гречиха рапс мука фуражная продовольственная мягкая твердая твёрдая высший первый второй
-класс сорт тонна тонны тонну тонн т кг ц руб рубли рублях за с без ндс включает включен включён
-доставка самовывоз склад склада элеватор со на да нет wheat barley corn grain ton kg rub exw fca dap'''.split())
 
 
-def _literal(value):
-    # У string нет опубликованных вариантов, как у enum. Не сохраняем свободную речь.
-    return (re.fullmatch(r'[а-яёА-ЯЁa-zA-Z]+(?:[ /-][а-яёА-ЯЁa-zA-Z]+){0,3}', value) is not None
-            and _TERMS.issuperset(re.split(r'[ /-]', value.lower())))
+def field_descriptor(field):
+    """Local only. The provider receives only the data_policy projection in _payload."""
+    meta = {k: deepcopy(field[k]) for k in ('key', 'type', 'unit', 'unit_aliases', 'options',
+                                             'branch_values', 'confirmation') if k in field}
+    meta['label'] = field.get('label') or field['key']
+    meta['question'] = field.get('question') or f"Уточните, пожалуйста, {meta['label']}?"
+    return meta
 
 
 def _version(value):
@@ -80,7 +76,7 @@ def validate_dialog_plan(plan, snapshot, *, scope, revision):
                 raise ValueError('branch')
             target, value = branch['field'], branch['value']
             if (not _valid_scalar(fields[target], value) or (target, value) in conditions
-                    or fields[target]['type'] == 'string' and not _literal(value)):
+                    or fields[target]['type'] == 'string' and value not in fields[target].get('branch_values', ())):
                 raise ValueError('operand')
             conditions.add((target, value))
     if not required <= seen:
@@ -96,8 +92,7 @@ def validate_dialog_plan(plan, snapshot, *, scope, revision):
         field = fields[fact['path']]
         if not field.get('ask_in_call'):
             continue
-        label = field.get('label') or _LABELS.get(field['key'], field['key'])
-        questions.append(dict(path=fact['path'], text=f'Уточните, пожалуйста, {label}?'))
+        questions.append(dict(path=fact['path'], text=field_descriptor(field)['question']))
     return dict(facts=facts, questions=questions)
 
 
@@ -145,7 +140,12 @@ def _prepare(gate, policy, client, scope, snapshot, revision):
                 return dict(status='ready', reason='validated', source='deepseek', plan=checked)
     if policy.get('individual_required', False) is False:
         try:
-            checked = validate_dialog_plan(policy.get('template'), snapshot, scope=scope, revision=revision)
+            template = policy.get('template')
+            if 'template' not in policy and policy.get('mode', 'LOCAL_ONLY') == 'LOCAL_ONLY':
+                template = dict(scope=scope, revision=revision, facts=[
+                    dict(path=path, type=f['type'], required=bool(f.get('required_for_completion')), branches=[])
+                    for path, f in _fields(snapshot).items()])
+            checked = validate_dialog_plan(template, snapshot, scope=scope, revision=revision)
         except ValueError:
             reason += ':invalid_template'
         else:

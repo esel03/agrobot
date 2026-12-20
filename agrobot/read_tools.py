@@ -13,7 +13,8 @@ from .operation_dialogue import OperationDialogue
 from .read_deadlines import ReadDeadline, WAIT_PHRASE
 from .read_references import (_request_address, bound_address, commercial_request, compatible,
                               knowledge_reference, rest_reference)
-from .schema import validate_card
+from .source_lookup import (bind_position, literal_binding, lookup_binding, published_lookup, chosen_option,
+                            validate_request)
 from .tools import authorize_tool
 from .understanding import ReadRoute, TurnContext
 
@@ -37,6 +38,9 @@ class _Read:
     voices: dict = field(default_factory=dict)
     binding: tuple | None = None
     answer: str | None = None
+    answer_response: str | None = None
+    delivered_ms: int | None = None
+    selected_from: '_Read | None' = None
 
 
 class ReadSession:
@@ -147,9 +151,23 @@ class ReadSession:
     def _voice(self, op, text, reference=None, *, reply=None, end=None):
         response_id = uuid4().hex
         timer = op.timer
+        if reference and 'lookup_key' in reference:
+            op.answer_response = response_id
 
         def allowed():
             if reference:
+                if 'lookup_key' in reference:
+                    try:
+                        live = self._live(self._cid)
+                        tool, = (t for t in self._snapshot['blocks']['actions']['tools']
+                                 if t.get('id') == reference['tool_id'])
+                        if (live.get('blocked') is not False or live.get('campaign_id') != self._cid
+                                or tool['mode'] != 'read' or tool['skill'] not in self._snapshot['profile']['skills']
+                                or (tool['kind'] != 'knowledge' and self._allowed(tool['url']) is not True)):
+                            return False
+                        authorize_tool(tool, live['skills'], live['tools'], reference['lookup_key'])
+                    except (ValueError, KeyError, TypeError, PermissionError, OSError):
+                        return False
                 return self._consistent(op, reference)
             return bool(self._state(op)) and (self._dialogue.read_started(response_id) or
                     (timer is op.timer and timer.state == 'pending' and not reply.done()
@@ -168,6 +186,60 @@ class ReadSession:
                 op.voices[response_id] = None  # Media can still own queued frames.
 
         op.voices[response_id] = asyncio.create_task(speak())
+
+    def _selection_current(self, op):
+        source = op.selected_from
+        if source is None:
+            return True
+        if (source.stopped or not self._speech.intact(source.final['turn_id'])
+                or source.card_version != op.card_version or source.address != op.address):
+            return False
+        ref = source.reference
+        tools = self._snapshot['blocks']['actions']['tools']
+        tool, = (t for t in tools if t.get('id') == ref['tool_id'])
+        live = self._live(self._cid)
+        if (live.get('blocked') is not False or live.get('campaign_id') != self._cid
+                or tool['mode'] != 'read' or tool['skill'] not in self._snapshot['profile']['skills']
+                or self._allowed(tool['url']) is not True):
+            return False
+        authorize_tool(tool, live['skills'], live['tools'], ref['lookup_key'])
+        return True
+
+    def _delivered_answer(self, response_id):
+        for read in self._reads.values():
+            if read.answer_response == response_id and not read.stopped:
+                read.delivered_ms = self._clock()
+                break
+
+    def prepare_option(self, final, *, topic_id, tool_call_id, option_id):
+        """Create only an OperationDialogue proposal from the immediately preceding delivered list.
+
+        Send playback receipts to actions.playback. Pass the selected proposal to
+        actions.offer separately. Only its later delivery and a new explicit
+        actions.consent can allow the writer to act.
+        """
+        denied = _result('unverified_or_stale_option')
+        if not self.actions or self._closed or not tool_call_id:
+            return denied
+        try:
+            source, = (r for r in self._reads.values() if r.call_id == tool_call_id
+                       and r.topic == topic_id and r.selected_from is None)
+            if (source.stopped or source.delivered_ms is None or not source.reference
+                    or not self._speech.published(final, after_ms=source.delivered_ms,
+                                                  following=source.final['turn_id'])
+                    or not self.actions.belongs(final, source.address)):
+                return denied
+            ref = chosen_option(source.reference, final['text'], option_id)
+            op = self._begin(final, topic_id, source.address, tool_call_id,
+                             binding=('selection', tool_call_id))
+            if not op:
+                return denied
+            op.selected_from, op.reference, op.call_id = source, ref, tool_call_id
+            if not self._selection_current(op) or not self._consistent(op, ref):
+                return denied
+            return self.actions.remember(op)
+        except (KeyError, ValueError, TypeError, AttributeError, sqlite3.Error):
+            return denied
 
     async def respond(self, final, *, topic_id, context):
         """Only a published final and trusted routes can enter the conversational path."""
@@ -204,7 +276,19 @@ class ReadSession:
                     if not proposing or route.tool_id or route.inputs:
                         return clarify
                     return self.actions.select(final, topic_id, route, fields, context.card_version)
-                if route.tool_id is None and fields.keys() == {'query'}:
+                inputs = {k: fields[slot] for k, slot in route.inputs.items()}
+                tool = None
+                if route.tool_id is not None:
+                    tools = self._snapshot['blocks']['actions']['tools']
+                    tool, = (t for t in tools if t.get('id') == route.tool_id and t.get('mode') == 'read')
+                if tool is not None and 'lookup' in tool:
+                    # Every interpreted slot must be used exactly once. An inventory
+                    # or schedule lookup never constitutes consent or a booking.
+                    if (proposing or set(route.inputs.values()) != fields.keys()
+                            or len(inputs) != len(fields)):
+                        return clarify
+                    binding = lookup_binding(tool, inputs)
+                elif route.tool_id is None and fields.keys() == {'query'}:
                     if proposing or type(fields['query']) is not str:
                         return clarify
                     binding = ('query', fields['query'])
@@ -214,19 +298,18 @@ class ReadSession:
                 if (target, binding) in seen:
                     return clarify
                 seen.add((target, binding))
-                inputs = {k: fields[slot] for k, slot in route.inputs.items()}
                 if route.tool_id is None:
                     if inputs:
                         return clarify
                 else:
-                    tools = self._snapshot['blocks']['actions']['tools']
-                    tool, = (t for t in tools if t.get('id') == route.tool_id and t.get('mode') == 'read')
-                    if set(inputs) != set(tool['inputs']) or tool['consent_required']:
+                    if set(inputs) != set(tool['inputs']) or tool.get('consent_required'):
                         return clarify
-                    request = bound_address(_request_address(tool['params'], inputs))
-                    if any(value is not None and value != wanted for value, wanted in zip(request, binding)):
-                        return clarify
-                    validate_card(self._snapshot['blocks']['schema'], inputs)
+                    if 'lookup' not in tool:
+                        request = bound_address(_request_address(tool['params'], inputs))
+                        if any(value is not None and value != wanted for value, wanted in zip(request, binding)):
+                            return clarify
+                    validate_request(self._snapshot['blocks']['schema'], tool, inputs,
+                                     table_key=address.get('table_key'), item_id=address.get('item_id'))
                 batch.append((route, fields, inputs, binding))
         except (KeyError, ValueError, TypeError, AttributeError):
             return clarify
@@ -286,9 +369,10 @@ class ReadSession:
         if (not self._state(op) or tool['mode'] != 'read' or type(consent) is not bool
                 or not isinstance(inputs, dict)
                 or tool['skill'] not in self._snapshot['profile']['skills']
-                or self._allowed(tool['url']) is not True):
+                or (tool['kind'] != 'knowledge' and self._allowed(tool['url']) is not True)):
             raise ValueError('denied')
-        validate_card(self._snapshot['blocks']['schema'], inputs)
+        validate_request(self._snapshot['blocks']['schema'], tool, inputs,
+                         table_key=op.address.get('table_key'), item_id=op.address.get('item_id'))
         for value in inputs.values():
             if (value is None or (isinstance(value, str) and not value.strip())
                     or (isinstance(value, list) and (not value or tool['method'] != 'POST'))):
@@ -313,6 +397,23 @@ class ReadSession:
             return _result('tool')
         tool = matches[0]
         inputs = deepcopy(inputs)
+        if 'lookup' in tool and op.binding is None:
+            try:
+                literal_binding(tool, inputs, op.final['text'])
+            except (TypeError, ValueError, KeyError):
+                return _result('unbound_request')
+        if tool.get('kind') == 'knowledge':
+            try:
+                self._authorize(op, tool, inputs, consent)
+                reference, text = published_lookup(self._knowledge, self._snapshot, tool, inputs)
+                bind_position(reference, tool, op.address.get('item_id'))
+                self._authorize(op, tool, inputs, consent)
+            except (KeyError, TypeError, ValueError, sqlite3.Error, OverflowError):
+                return _result('no_source')
+            if not self._log('knowledge_found', op, reference=reference):
+                return _result('journal')
+            op.reference = reference
+            return self._answer(op, reference, text)
         for attempt in range(2 if tool['retry_policy'] == 'bounded' else 1):
             previous = op.call_id
             op.call_id = None
@@ -349,6 +450,7 @@ class ReadSession:
                     self._authorize(op, tool, inputs, consent)
                     reference, text = rest_reference(body, tool, inputs, op.final['text'], op.call_id,
                                                      self._secrets, binding=op.binding)
+                    bind_position(reference, tool, op.address.get('item_id'))
                 except Exception:
                     reason = 'invalid_or_stale'
                 else:

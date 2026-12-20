@@ -76,7 +76,7 @@ class OperationDialogue:
             return False
         state = self._dialogue.read_state(final, accept=accept)
         try:
-            return bool(state and state['card_version'] == op.card_version and
+            return bool(state and state['card_version'] == op.card_version and self._reads._selection_current(op) and
                         self._reads._current(deepcopy(final), op.topic, deepcopy(op.address)) is True)
         except (ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
             return False
@@ -114,7 +114,7 @@ class OperationDialogue:
         final = deepcopy(final)
         if (not self._active(op, final, accept=True) or type(delta) is not dict
                 or encode(delta.get('confirmation')) != encode(_citation(final))
-                or (parent and final != op.final)):
+                or ((parent or op.selected_from is not None) and final != op.final)):
             return _reject()
         data = deepcopy(dict(topic_id=op.topic, tool_id=tool_id, address=_address(op.address),
                              inputs=inputs, delta=delta, terms=terms, resource=str(op.reference['resource']),
@@ -129,6 +129,10 @@ class OperationDialogue:
         details = ', '.join(f'{k}: {v}' for k, v in data['terms'].items())
         question = (f"{position}{data['resource']}, {address['field']}: {data['delta']['value']}. "
                     f"{details}. Подтверждаете действие {tool_id} на этих условиях?")
+        if op.selected_from is not None:
+            row = op.reference['rows'][op.reference['selection']]
+            question = (f"Вариант {op.reference['selection'] + 1}. {row['spoken']}. "
+                        f"Подтверждаете действие {tool_id} на этих условиях?")
         offer = dict(data, response_id=response_id, turn_id=final['turn_id'], revision=final['revision'],
                      source_turn=_citation(op.final))
         self._offers.clear()  # There can be only one outstanding spoken action question.
@@ -146,6 +150,7 @@ class OperationDialogue:
         response = event['response_id']
         if response in self._offers or response in self._questions.values():
             self._delivered[response] = self._reads._clock()
+        self._reads._delivered_answer(response)
         return True
 
     def consent(self, response_id, final, *, accepted):

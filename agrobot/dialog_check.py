@@ -8,6 +8,7 @@ from time import monotonic
 from uuid import uuid4
 
 from . import data_policy
+from .agro_template import synthetic_contract
 from .deepseek import CheckTransport, DeepSeekClient, validate_check
 from .draft_proposal import Address, Proposal, Request, Snapshot, classify_proposal
 from .facts import apply_fact, check_fragment_owner, fact_result, turn_bindings
@@ -27,15 +28,10 @@ class _Denied(Exception):
 
 def _classify(req, options, result, snapshot):
     a = req.address
-    text = req.fragment.lower()
-    if 'question' in result and (a.field != 'price' or req.value_type not in (int, float)
-                                 or not text.startswith('цена ')):
-        return 'invalid'
     for row in result['proposals']:
         if row['field'] != a.field:
             return 'foreign'
-        prefix = {'price': 'цена ', 'volume': 'объ', 'vat': ('ндс ', 'без ндс')}[a.field]
-        if not text.startswith(prefix) or options is not None and row['value'] not in options:
+        if options is not None and row['value'] not in options:
             return 'invalid'
         p = Proposal(a, row['value'], row['source_start'], row['source_end'], row['quote'])
         reason = classify_proposal(req, p, snapshot)
@@ -152,6 +148,8 @@ class DialogCheckSession:
                     or decision['allowed'] and (mode != 'CLOUD_SYNTHETIC' or decision['reason'] != 'synthetic'
                                                 or decision['payload'] != payload)):
                 raise ValueError('Invalid filter decision')
+            if decision['allowed'] and synthetic_contract(payload['fragment'])['key'] != job.request.address.field:
+                return dict(allowed=False, reason='not_whitelisted')
             return decision
         except Exception:
             return dict(allowed=False, reason='filter_error')

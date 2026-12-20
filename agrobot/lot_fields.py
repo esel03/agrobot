@@ -1,9 +1,11 @@
-"""Партии Агро: резервирование упоминаний и независимое представление фактов."""
+"""Адресное резервирование упоминаний и независимое представление фактов."""
 from copy import deepcopy
 from math import isfinite
 
 from .facts import _natural, _same_fragment, _speech, _text, turn_bindings
-from .schema import OFFER_FIELDS as _FIELDS
+from .schema import _valid_scalar, validate_schema, validate_card
+from .legacy_fields import OFFER_FIELDS as _FIELDS
+from .field_values import field_spec, needs_spoken
 
 
 _DETAILS = {'volume': ('unit',), 'price': ('unit', 'currency')}
@@ -14,6 +16,8 @@ def agro_schema() -> dict:
     fields = [dict(key=key, type=kind, ask_in_call=True, required_for_completion=True)
               for key, kind in _FIELDS.items()]
     for field in fields:
+        if field['key'] in ('price', 'volume', 'vat'):
+            field['confirmation'] = 'spoken'
         if field['key'] == 'vat':
             field['options'] = list(_VAT)
     return dict(fields=[dict(key='offers', type='array<object>', fields=fields)])
@@ -34,9 +38,20 @@ def bind_lot(state, *, table_key, source, fragment_id, origin_fragment_id=None):
     scope = {k: state.get(k) for k in ('campaign_id', 'contact_id', 'attempt_id')}
     if not all(map(_text, scope.values())) or not _natural(state.get('version')):
         raise ValueError('Invalid reservation scope')
-    if '/' in table_key or not isinstance(state['card'].get(table_key), list):
+    schema = state.get('schema')
+    columns = None
+    if schema is not None:
+        validate_schema(schema)
+        columns = next((t['fields'] for t in schema['fields']
+                        if t['key'] == table_key and t['type'] == 'array<object>'), None)
+        if columns is None:
+            raise ValueError('Unknown table')
+    if '/' in table_key or (not isinstance(state['card'].get(table_key), list)
+                            and (columns is None or state['card'].get(table_key) is not None)):
         raise ValueError('Unknown table')
     result = deepcopy(state)
+    if result['card'].get(table_key) is None:
+        result['card'][table_key] = []
     rows = result['card'][table_key]
     bindings = turn_bindings(state, table_key, source)
     revision = source['revision']
@@ -69,7 +84,9 @@ def bind_lot(state, *, table_key, source, fragment_id, origin_fragment_id=None):
             serial += 1
         item = f'P{serial}'
         row = dict(item_id=item)
-        if table_key == 'offers':
+        if columns is not None:
+            row.update(dict.fromkeys(f['key'] for f in columns))
+        elif table_key == 'offers':
             row.update(dict.fromkeys(_FIELDS))
         rows.append(row)
     evidence = {k: source[k] for k in ('turn_id', 'revision', 'time_ms', 'quote')}
@@ -111,9 +128,40 @@ def _validate_state(field, state):
         _require_text(value, field)
 
 
-def validate_lots(tables: dict) -> None:
+def _typed_state(spec, state):
+    key = spec['key']
+    if (not isinstance(state, dict) or 'history' in state
+            or not {'value', 'status', 'source'} <= state.keys()):
+        raise ValueError(f'{key}: неполное состояние')
+    if state['status'] == 'unknown':
+        if state['value'] is not None or state['source'] is not None or not _text(state.get('reason')):
+            raise ValueError(f'{key}: некорректное неизвестное значение')
+        return
+    if (state['status'] != 'confirmed' or not _valid_scalar(spec, state['value'])
+            or isinstance(state['value'], str) and not state['value'].strip()
+            or spec.get('unit') and state.get('unit') != spec['unit']):
+        raise ValueError(f'{key}: неверный тип, единица или статус')
+    source = state['source']
+    if needs_spoken(spec):
+        if not isinstance(source, dict):
+            raise ValueError(f'{key}: отсутствует устная сверка')
+        _speech(source.get('statement'))
+        _speech(source.get('answer'))
+    elif isinstance(source, dict):
+        _speech(source)
+    else:
+        _require_text(source, 'source')
+
+
+def validate_lots(tables: dict, *, schema=None) -> None:
     if not isinstance(tables, dict):
         raise ValueError('Ожидается словарь таблиц')
+    if schema is not None:
+        validate_schema(schema)
+        declared = {t['key']: {f['key']: f for f in t['fields']}
+                    for t in schema['fields'] if t['type'] == 'array<object>'}
+        if tables.keys() - declared.keys():
+            raise ValueError('Неизвестная таблица')
     for table_key, rows in tables.items():
         _require_text(table_key, 'table_key')
         if not isinstance(rows, list):
@@ -127,59 +175,77 @@ def validate_lots(tables: dict) -> None:
             if item_id in seen:
                 raise ValueError('Повтор item_id внутри таблицы')
             seen.add(item_id)
-            fields = _FIELDS if table_key == 'offers' else row.keys() & _FIELDS.keys()
+            if schema is not None:
+                fields = declared[table_key]
+                if row.keys() - fields.keys() - {'item_id'} or '/' in item_id:
+                    raise ValueError('Неизвестная колонка или неверный адрес позиции')
+            else:
+                fields = _FIELDS if table_key == 'offers' else row.keys() & _FIELDS.keys()
             for field in fields:
                 current = row.get(field)
                 if not isinstance(current, dict) or not isinstance(current.get('history'), list):
                     raise ValueError(f'{field}: нужно поле со списком истории')
                 state = current.copy()
                 history = state.pop('history')
-                _validate_state(field, state)
-                for previous in history:
-                    _validate_state(field, previous)
+                for version in (state, *history):
+                    if schema is None:
+                        _validate_state(field, version)
+                    else:
+                        _typed_state(fields[field], version)
 
 
-def _present(field, fact):
+def _present(field, fact, *, typed=False):
     if not fact or fact['confirmation'] == 'unknown':
         return dict(value=None, status='unknown', source=None, reason=fact['reason'] if fact else 'not_asked')
     result = dict(value=fact['value'], status=fact['confirmation'], source=deepcopy(fact['source']))
-    if field == 'price':
+    if typed:
+        if fact.get('unit') is not None:
+            result['unit'] = fact['unit']
+    elif field == 'price':
         result['currency'], _, result['unit'] = fact['unit'].partition('/')
     elif field == 'volume':
         result['unit'] = fact['unit']
     return result
 
 
-def lot_snapshot(state) -> dict:
+def lot_snapshot(state, *, schema=None) -> dict:
     """Project current and historical units independently; never store a second card."""
     tables = {}
-    for table in ('offers', 'delivery_rates'):
-        if table not in state['card']:
-            continue
+    schema = schema if schema is not None else state.get('schema')
+    if schema is not None:
+        validate_card(schema, state['card'])
+        groups = {t['key']: [f['key'] for f in t['fields']]
+                  for t in schema['fields'] if t['type'] == 'array<object>'}
+    else:
+        groups = {k: v for k, v in (('offers', _FIELDS), ('delivery_rates', ('price',))) if k in state['card']}
+    for table, columns in groups.items():
         tables[table] = []
-        for row in state['card'][table]:
+        for row in state['card'].get(table) or ():
             item = row['item_id']
             projected = dict(item_id=item)
-            for field in (_FIELDS if table == 'offers' else ('price',)):
+            for field in columns:
                 fact = state['facts'].get(f'{table}/{item}/{field}')
-                current = _present(field, fact)
-                if current['value'] != row.get(field):
+                current = _present(field, fact, typed=schema is not None)
+                if current['value'] != row.get(field) or type(current['value']) is not type(row.get(field)):
                     raise ValueError('Card and lot evidence disagree')
-                current['history'] = [_present(field, old) for old in fact['history']] if fact else []
+                current['history'] = [_present(field, old, typed=schema is not None) for old in fact['history']] if fact else []
                 projected[field] = current
             tables[table].append(projected)
-    validate_lots(tables)
+    validate_lots(tables, schema=schema)
     return tables
 
 
-def correct_lot_field(tables: dict, *, table_key, item_id, field, replacement) -> dict:
-    validate_lots(tables)
+def correct_lot_field(tables: dict, *, table_key, item_id, field, replacement, schema=None) -> dict:
+    validate_lots(tables, schema=schema)
     _require_text(table_key, 'table_key')
     _require_text(item_id, 'item_id')
     _require_text(field, 'field')
-    if field not in _FIELDS:
-        raise ValueError('Недопустимое поле партии')
-    _validate_state(field, replacement)
+    if schema is not None:
+        _typed_state(field_spec(schema, table_key, field), replacement)
+    else:
+        if field not in _FIELDS:
+            raise ValueError('Недопустимое поле партии')
+        _validate_state(field, replacement)
     rows = tables.get(table_key, [])
     for index, row in enumerate(rows):
         if row['item_id'] == item_id and field in row:

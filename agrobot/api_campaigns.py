@@ -44,6 +44,20 @@ def version(actual, requested):
         raise Conflict('version: данные изменились. Обновите страницу')
 
 
+def blank_blocks():
+    """Пустая схема. Ни один подключённый сервис не выбирается автоматически."""
+    return dict(
+        dialogue=dict(role='Менеджер', goal='Собрать сведения по карточке',
+                      script='Представьтесь и задавайте вопросы по одному.',
+                      knowledge_base='', branches={}, objections={}, collect=True),
+        schema=dict(fields=[]),
+        funnel=dict(stages=['Новая'], rules=[], triggers=[]),
+        actions=dict(tools=[]),
+        delivery=dict(did=None, line_id=None, timezone='Europe/Moscow', days=[1, 2, 3, 4, 5],
+                      window_start='10:00', window_end='18:00', evening_start='17:00',
+                      busy_minutes=30, no_answer_minutes=60, attempt_limit=2, weight=1, limit=1))
+
+
 def rental_blocks():
     def field(name, label, kind, required=False, **extra):
         return dict(key=name, label=label, type=kind, ask_in_call=True,
@@ -88,6 +102,9 @@ def dependencies(blocks):
         links.setdefault(blocks['funnel']['positions_field'], []).append('funnel.positions_field')
     for index, tool in enumerate(blocks['actions']['tools']):
         for name in tool.get('inputs', []):
+            mapping = tool.get('lookup', {})
+            if name in mapping.get('columns', []):
+                name = mapping['table'] + '.' + name
             links.setdefault(name.replace('/', '.'), []).append(f'actions.tools.{index}.inputs')
         if 'verification' in tool:
             name = tool['verification']['key_input'].replace('/', '.')
@@ -137,7 +154,7 @@ class Editor:
         self.owner = title(owner_id)
         self.dids = list(('+12025550101', '+12025550102') if dids is None else dids)
         self.lines = list(('local-1', 'local-2') if lines is None else lines)
-        self.skills = list(('prices', 'availability') if skills is None else skills)
+        self.skills = list(('prices', 'availability', 'catalogue') if skills is None else skills)
         with self.db() as db:
             api_assignment.install(db)
             db.executescript('''
@@ -150,6 +167,10 @@ class Editor:
                 CREATE TABLE IF NOT EXISTS web_previews(
                     token TEXT PRIMARY KEY, owner_id TEXT, manager_id TEXT, campaign_id TEXT,
                     draft_version INTEGER, profile_version INTEGER, knowledge_version INTEGER);
+                CREATE TABLE IF NOT EXISTS web_campaign_history(
+                    owner_id TEXT, campaign_id TEXT, version INTEGER, manager_id TEXT,
+                    blocks TEXT NOT NULL, knowledge_version INTEGER,
+                    PRIMARY KEY(owner_id,campaign_id,version));
                 CREATE TABLE IF NOT EXISTS web_starts(
                     owner_id TEXT, command_id TEXT, request TEXT, receipt TEXT,
                     PRIMARY KEY(owner_id,command_id));
@@ -252,14 +273,17 @@ class Editor:
 
     def _new_manager(self, db, name, template, profile):
         name = title(name)
-        if template not in ('agro', 'rental') or not self.dids:
+        if template not in ('agro', 'rental', 'blank') or not self.dids:
             raise ValueError('template: недоступный шаблон или номер')
         mid = key()
         if profile is None:
             rental = template == 'rental'
             role = 'Консультант по прокату' if rental else 'Менеджер по закупкам'
             skill = 'availability' if rental else 'prices'
-            profile = dict(identity=dict(name=name, organization='Прокат' if rental else 'Агро', position=role),
+            organization = 'Прокат' if rental else 'Агро'
+            if template == 'blank':
+                role, organization, skill = 'Менеджер', 'Организация', None
+            profile = dict(identity=dict(name=name, organization=organization, position=role),
                            role=role, voice=(self.voices[-1 if rental else 0] if self.voices else
                                              ('Нейтральный' if rental else 'Деловой')), language='ru',
                            timezone='Europe/Moscow', knowledge_base='', style='Вежливый',
@@ -310,6 +334,8 @@ class Editor:
             blocks = build_agro_blocks()
         elif template == 'rental':
             blocks = rental_blocks()
+        elif template == 'blank':
+            blocks = blank_blocks()
         else:
             raise ValueError('template: неизвестный шаблон')
         if not self.lines:
@@ -339,7 +365,11 @@ class Editor:
         manager = self.manager(row['manager_id'], db)
         blocks = json.loads(row['blocks'])
         published = publication.current_view(db, self.owner, cid) if row['published_version'] else None
+        history = [r[0] for r in db.execute('''SELECT version FROM web_campaign_history
+                   WHERE owner_id=? AND campaign_id=? AND version<? ORDER BY version DESC''',
+                   (self.owner, cid, row['published_version']))]
         return dict(row, id=cid, profile=manager['profile'], manager_version=manager['version'],
+                    previous_versions=history,
                     published_manager_id=published['manager_id'] if published else None,
                     published_manager_version=published['manager_version'] if published else None,
                     published_source_id=published.get('source_id') if published else None,
@@ -350,10 +380,42 @@ class Editor:
                     blocks=blocks, dependencies=dependencies(blocks), sample=sample(blocks['schema']['fields']),
                     knowledge_version=self._kb_version(db, 'campaign', cid))
 
+    def restore_draft(self, cid, version_number, knowledge_version, target):
+        """Copy an earlier configuration into a draft. Publication and access checks still apply."""
+        with self.db(True) as db:
+            c = self.campaign(cid, db)
+            version(c['version'], version_number)
+            version(c['knowledge_version'], knowledge_version)
+            if target == 'agro-migration' and c['template'] == 'agro':
+                from .agro_template import upgrade_agro_blocks
+                blocks = upgrade_agro_blocks(c['blocks'])
+            else:
+                if type(target) is not int or target not in c['previous_versions']:
+                    raise ValueError('target: неизвестная версия')
+                saved = db.execute('''SELECT * FROM web_campaign_history WHERE owner_id=?
+                                     AND campaign_id=? AND version=?''', (self.owner, cid, target)).fetchone()
+                if saved['manager_id'] != c['manager_id']:
+                    raise Conflict('manager_id: для восстановления требуется исходный профиль')
+                blocks = json.loads(saved['blocks'])
+                docs = db.execute("""SELECT documents FROM web_documents WHERE scope='campaign'
+                                   AND resource_id=? AND version=?""", (cid, saved['knowledge_version'])).fetchone()
+                if not docs:
+                    raise Conflict('knowledge_version: исходная база знаний недоступна')
+                _index(db, 'campaign', cid, json.loads(docs[0]), knowledge_version)
+            manager = self.manager(c['manager_id'], db)
+            data = self._validate(cid, manager, blocks)
+            db.execute('''UPDATE campaign_drafts SET version=version+1,blocks=?
+                          WHERE owner_id=? AND campaign_id=?''', (data, self.owner, cid))
+            self._invalidate(db, c['manager_id'], cid)
+            return self.campaign(cid, db)
+
     def edit_campaign(self, cid, version_number, name, blocks):
         with self.db(True) as db:
             c = self.campaign(cid, db)
             version(c['version'], version_number)
+            if c['template'] == 'blank' and (not isinstance(blocks, dict) or
+                    not isinstance(blocks.get('dialogue'), dict) or blocks['dialogue'].get('collect') is not True):
+                raise ValueError('dialogue.collect: нужен режим вопросов по схеме')
             manager = self.manager(c['manager_id'], db)
             db.execute('''UPDATE campaign_drafts SET version=version+1,blocks=?
                           WHERE owner_id=? AND campaign_id=?''', (self._validate(cid, manager, blocks), self.owner, cid))
@@ -441,6 +503,14 @@ class Editor:
             if not stamp:
                 raise Conflict('token: требуется предпросмотр этой кампании')
             live = self.live(db, dict(c, manager_id=stamp['manager_id']))
+        with self.db(True) as db:
+            c = self.campaign(cid, db)
+            if c['published_version']:
+                prev = publication.current_view(db, self.owner, cid)
+                kb = publication.kb_pair(db, self.owner, prev['manager_id'], cid)
+                db.execute('''INSERT OR IGNORE INTO web_campaign_history VALUES (?,?,?,?,?,?)''',
+                           (self.owner, cid, prev['config_version'], prev['manager_id'],
+                            drafts._encode(prev['blocks']), kb.get(cid)))
         with closing(api_assignment.AssignmentStore(self.path)) as store:
             receipt = store.publish(self.owner, title(command_id), token, live)
         if receipt['status'] != 'config_published':

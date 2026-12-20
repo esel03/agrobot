@@ -221,6 +221,22 @@ def check_proposal(db, scope, data, *, options=()):
              ref['tool_call_id'])).fetchone()
         require(receipt and receipt[0] == encode(ref), 'unverified_read')
     resource = data['resource']
+    if 'lookup_key' in ref:
+        # The trusted read executor bound the ordered menu and selected index in
+        # operation_sources. Neither the application nor a model may add terms
+        # that were not in the spoken option or substitute another request.
+        index = ref.get('selection')
+        require(type(index) is int and 0 <= index < len(ref['rows']), 'missing_selection')
+        selected = ref['rows'][index]
+        require(str(selected['option_id']) == resource
+                and encode(selected['values']) == encode(data['terms']), 'changed_selection')
+        binding = dict(ref['lookup_key'])
+        for key, value in selected['values'].items():
+            require(key not in binding or encode(binding[key]) == encode(value), 'conflicting_selection')
+            binding[key] = value
+        require(all((k in binding and encode(v) == encode(binding[k]))
+                    or (k not in binding and encode(v) == encode(selected['option_id']))
+                    for k, v in inputs.items()), 'unbound_selection')
     # Prefer an explicit semantic binding on either side of the parameter map.
     # A renamed selector is safe only when it is unambiguous in the request.
     sent = set(tool['params'].values())

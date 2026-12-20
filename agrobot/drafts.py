@@ -62,6 +62,8 @@ def _validate_blocks(blocks, profile):
         if not isinstance(block, dict) or {'identity', 'voice', 'skills', 'dids'} & block.keys():
             raise ValueError(f'Недопустимый блок {key}')
     dialogue = blocks['dialogue']
+    if 'collect' in dialogue and type(dialogue['collect']) is not bool:
+        raise ValueError('dialogue.collect')
     for key in ('role', 'goal', 'script'):
         if not _text(dialogue.get(key)):
             raise ValueError(f'dialogue.{key}')

@@ -200,7 +200,10 @@ class Training:
         heard = self.studio.transcribe(self.service, cid, base64.b64encode(first[0]).decode('ascii'))
         if any(heard['context'][k] != meta[k] for k in ('campaign_id', 'manager_id', 'config_version', 'manager_version')):
             raise Conflict('config_version: контекст распознавания изменился')
-        answer = self.studio.dialogue(self.service, cid, heard['raw_text'], meta['config_version'], history[-3:], rid)
+        last = lines[-1].get('collection') if lines else None
+        link = dict(collection_id=last['session_id'], collection_version=last['version']) if last else {}
+        answer = self.studio.dialogue(self.service, cid, heard['raw_text'], meta['config_version'],
+                                      history[-3:], rid, **link)
         if answer['dial'] is not False or answer['operations'] or answer['manager_version'] != meta['manager_version']:
             raise StudioUnavailable
         second = self._speak(meta, answer['text'])
@@ -208,6 +211,8 @@ class Training:
         t1, u1 = _line(rid, 'in', start, first, heard['raw_text'], heard['model'])
         t2, u2 = _line(rid, 'out', t1['end_ms'], second, answer['text'], answer['model'])
         u1.update(engine_start_ns=heard['engine_start_ns'], engine_end_ns=heard['engine_end_ns'])
+        if 'collection' in answer:
+            u2['collection'] = {k: answer['collection'][k] for k in ('session_id', 'version')}
         u2.update(elapsed_ms=answer['elapsed_ms'], warnings=answer['warnings'], decision=answer['kind'])
         with self._scope(cid, sid) as (db, core, current):
             if self._previous(db, sid, rid, digest):

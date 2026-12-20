@@ -8,6 +8,7 @@ from .commands import MIGRATION_HOLDS
 from .delivery import validate_delivery
 from .drafts import _encode, _ids, _validate_blocks, _validate_profile
 from .schema import validate_schema
+from .source_lookup import input_path, validate_published_lookups
 from .storage import LocalStore, begin_write
 
 
@@ -75,7 +76,7 @@ def _validated_view(cid, campaign, manager):
     fields = dict(_fields(blocks['schema']))
     _check_targets(campaign.get('field_mapping', {}), fields)
     for tool in blocks['actions']['tools']:
-        if any(key not in fields for key in tool.get('inputs', [])):
+        if any(input_path(tool, key) not in fields for key in tool.get('inputs', [])):
             raise ValueError('actions.tools.inputs: неизвестное поле')
         if 'verification' in tool:
             key = tool['verification']['key_input']
@@ -257,6 +258,9 @@ class PublicationStore(LocalStore):
                     _check_mapping(previous, blocks['schema'], edit.get('field_mapping', {}))
                 view = _validated_view(cid, campaign, managers[mid])
                 _rights(view, live)
+                version_used = validate_published_lookups(self._db, owner, view, live)
+                if version_used is not None:
+                    basis.setdefault('lookup_versions', {})[cid] = version_used
             except ValueError as exc:
                 result['errors'].append(_error(cid, str(exc)))
                 continue

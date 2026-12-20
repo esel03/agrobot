@@ -2,9 +2,41 @@
 import re
 
 from .reference_facts import _NUMBER, _VALUES
+from .field_values import canonical, field_spec, normalize_quote, render_readback, readback_parts
 
 
-def correction_body(field, item, old, new, statement, *, card=None, table=None):
+def correction_body(field, item, old, new, statement, *, card=None, table=None,
+                    schema=None, at=None, timezone=None):
+    if schema is not None:
+        try:
+            spec = field_spec(schema, table, field)
+            if table is None:
+                if item is not None:
+                    return None
+                row = card or {}
+            else:
+                if not item or not card:
+                    return None
+                row, = [r for r in card[table] if r.get('item_id') == item]
+            quote = re.sub(r'^нет(?:,|\s)\s*', '', statement.strip(), flags=re.IGNORECASE)
+            value = normalize_quote(spec, quote, at=at, timezone=timezone)
+            if value is None or canonical(new) != canonical(render_readback(spec, value, row)):
+                return None
+            if not old or canonical(old) == canonical(new):
+                return None
+            before, after = readback_parts(spec, row)
+            normalized = canonical(old)
+            if not normalized.startswith(before) or not normalized.endswith(after):
+                return None
+            old_value = normalized[len(before):len(normalized)-len(after) if after else None].strip()
+            if not old_value or any(c in old_value for c in '?{}'):
+                return None
+            if spec['type'] == 'number' and normalize_quote({'type': 'number'}, old_value) is None:
+                return None
+            return f"{value} {spec.get('unit', '')}".strip()
+        except (ValueError, KeyError, TypeError):
+            return None
+
     def normalize(text):
         return ' '.join(text.casefold().replace('ё', 'е').split())
 

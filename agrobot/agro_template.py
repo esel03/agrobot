@@ -1,5 +1,8 @@
 """Стартовые блоки «Агро-закупок». Профиль, права и версия задаются при публикации."""
 
+from copy import deepcopy
+import re
+
 from .agro_funnel_template import build_agro_funnel
 from .lot_fields import agro_schema
 
@@ -15,16 +18,22 @@ def _schema() -> dict:
                   vat='условия НДС', quality='качество и сорт', shipment='условия отгрузки')
     for field in offers['fields']:
         field['label'] = labels[field['key']]
-        if field['key'] == 'volume':
+        field['question'] = f"Уточните, пожалуйста, {field['label']}?"
+        if field['key'] == 'product':
+            field['branch_values'] = ['пшеница', 'ячмень', 'кукуруза', 'рожь', 'овёс', 'соя', 'подсолнечник',
+                                      'зерно', 'масло', 'сахар', 'картофель', 'горох', 'гречиха', 'рапс', 'мука']
+        elif field['key'] == 'volume':
             field['unit'] = 'т'
+            field['unit_aliases'] = ['тонна', 'тонны', 'тонн', 'тонну']
         elif field['key'] == 'price':
             field['unit'] = '₽/т'
+            field['unit_aliases'] = ['рублей за тонну', 'рубля за тонну', 'рубль за тонну', 'руб/т']
     return {'fields': [
         dict(key='enterprise', label='Предприятие', type='string', required_before_call=True),
         dict(key='contact', label='Контактное лицо', type='string'),
         dict(key='phone', label='Телефон', type='string'),
         dict(key='timezone', label='Часовой пояс контакта', type='string'),
-        dict(key='stock', label='наличие продукции для продажи', type='enum',
+        dict(key='stock', label='наличие продукции для продажи', type='enum', question='Что есть в продаже сейчас?',
              options=['есть', 'нет', 'позже'], ask_in_call=True, required_for_completion=True),
         dict(key='busy_reported', label='ЛПР сообщил о занятости', type='boolean'),
         dict(key='harvest_date', label='Срок уборки (не перезвон)', type='string'),
@@ -67,6 +76,67 @@ def _dialogue() -> dict:
         mode='LOCAL_ONLY',
         individual_required=False,
     )
+
+
+def upgrade_agro_blocks(blocks):
+    """Explicit draft migration. Never mutate a stored snapshot or change field keys."""
+    from .funnel import validate_funnel
+    upgraded = deepcopy(blocks)
+    roots = {f['key']: f for f in upgraded['schema']['fields']}
+    columns = {f['key']: f for f in roots.get('offers', {}).get('fields', [])}
+    if any(columns.get(k, {}).get('type') != t for k, t in (
+            ('product', 'string'), ('volume', 'number'), ('price', 'number'), ('vat', 'enum'))):
+        raise ValueError('Не найдена исходная таблица агрокампании')
+
+    def extend(actual, defaults):
+        if actual is None or actual['type'] != defaults['type']:
+            return
+        for key in ('question', 'branch_values', 'confirmation', 'unit_aliases'):
+            if key not in defaults or key in actual:
+                continue
+            if key == 'unit_aliases' and actual.get('unit') != defaults.get('unit'):
+                continue
+            if key == 'question' and actual.get('label', defaults['label']) != defaults['label']:
+                continue
+            actual[key] = defaults[key]
+
+    for spec in _schema()['fields']:
+        if spec['key'] == 'offers':
+            for child in spec['fields']:
+                extend(columns.get(child['key']), child)
+        else:
+            extend(roots.get(spec['key']), spec)
+    validate_funnel(upgraded['schema'], upgraded['funnel'])
+    return upgraded
+
+
+# Изолированный адаптер вопросов и разрешённых синтетических примеров до миграции.
+# Эти данные не используются для выбора отрасли и не расширяют data_policy.
+_LEGACY_OPEN = {
+    'vat': re.compile(r'(?:уточните )?ндс|с ндс или без'),
+    'amount': re.compile(r'(?:какой объ[её]м|какое количество|сколько(?: тонн| килограммов)?)'),
+    'price': re.compile(r'(?:какая цена|какова цена|сколько стоит|поч[её]м)(?: за (?:тонну|килограмм|партию))?'),
+}
+_LEGACY_OPEN['volume'] = _LEGACY_OPEN['amount']
+
+
+def legacy_readback(field, text):
+    pattern = _LEGACY_OPEN.get(field)
+    return pattern is not None and not pattern.fullmatch(text)
+
+
+def synthetic_contract(fragment):
+    """Static vocabulary of the approved external demo, never campaign-provided text."""
+    text = fragment.casefold().replace('ё', 'е')
+    if text.startswith('цена '):
+        return dict(key='price', type='number', clarification='unit',
+                    questions=('Цена за тонну или за партию?', 'Цена за тонну или партию?',
+                               'Стоимость за тонну или за партию?', 'Стоимость за тонну или партию?'))
+    if text.startswith('объем '):
+        return dict(key='volume', type='number')
+    if text.startswith(('ндс ', 'без ндс')):
+        return dict(key='vat', type='enum', options=['включён', 'без НДС'])
+    raise ValueError('Фрагмент вне области демонстрации')
 
 
 def build_agro_blocks() -> dict:

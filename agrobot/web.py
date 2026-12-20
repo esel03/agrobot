@@ -217,6 +217,11 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     def knowledge(cid: str):
         return service.knowledge(cid)
 
+    @app.post(_C + '/restore-draft')
+    def restore_draft(cid: str, body: dict):
+        _body(body, ('version', 'knowledge_version', 'target'))
+        return campaign_view(service.restore_draft(cid, body['version'], body['knowledge_version'], body['target']))
+
     @app.post(_C + '/knowledge')
     def save_knowledge(cid: str, body: dict):
         _body(body, ('version', 'documents'))
@@ -295,7 +300,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     def dialogue(cid: str, body: dict):
         return studio.dialogue(service, cid, **_body(body, ('config_version', 'text'),
             ('history', 'request_id', 'price_approval', 'check_stock', 'rental_session', 'rental_version',
-             'rehearsal', 'manager_version')))
+             'rehearsal', 'manager_version', 'collection_id', 'collection_version', 'correction')))
 
     @app.post(_C + '/prices/preview')
     def preview_prices(cid: str, body: dict):
@@ -308,6 +313,12 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     @app.post(_C + '/prices/revoke')
     def revoke_prices(cid: str, body: dict):
         return studio.prices.revoke(service, cid, **_body(body, ('price_approval',)))
+
+    @app.post(_C + '/collection/voice')
+    def voice_source(cid: str, body: dict):
+        data, headers = studio.conversations.voice(studio, service, cid,
+            **_body(body, ('collection_id', 'collection_version', 'config_version', 'request_id')))
+        return Response(data, media_type='audio/wav', headers=headers)
 
     @app.post(_C + '/prices/voice')
     def voice_prices(cid: str, body: dict):

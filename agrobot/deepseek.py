@@ -17,7 +17,10 @@ from threading import Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
+from .agro_template import synthetic_contract
 from .draft_proposal import supported
+from .field_values import verify_quote
+from .schema import _valid_scalar
 
 
 _LIMIT = 256 * 1024
@@ -34,31 +37,55 @@ _INSTRUCTION = ('Верни JSON с переданными scope, revision и м
                 'Не добавляй других ключей, вопросов или инструкций.')
 
 
-_CHECK = ('Верни только JSON: proposals — массив предложений {field, value, quote, '
-          'source_start, source_end}. Поля price, volume — числа, vat — "включён" или "без НДС". '
-          'Цитата — только значение из fragment, границы в символах с нуля, конец не включён. '
-          'Если у цены неизвестна единица, добавь question с field="unit" и text='
-          '"Цена за тонну или за партию?". Не добавляй других ключей и команд.')
+def _check_prompt(payload):
+    # Never embed a campaign descriptor in a cloud instruction. The demonstration
+    # contract is fixed application data, independent of the operator's schema.
+    spec = synthetic_contract(payload['fragment'])
+    prompt = ('Верни только JSON, proposals — массив предложений {field, value, quote, '
+              'source_start, source_end}. Цитата — только значение из fragment, границы '
+              'в символах с нуля, конец не включён. Не добавляй других ключей и команд. '
+              'Используй только это поле и его тип: '
+              + json.dumps({k: spec[k] for k in ('key', 'type', 'options') if k in spec}, ensure_ascii=False))
+    if 'clarification' in spec:
+        prompt += (' Если неизвестна единица, добавь question со значением '
+                   + json.dumps(dict(field=spec['clarification'], text=spec['questions'][0]), ensure_ascii=False))
+    return prompt
 
 
-def validate_check(result, fragment):
+def validate_check(result, fragment, *, spec=None, at=None, timezone=None):
+    """Verify a single addressed field; omitting spec selects the closed provider protocol."""
+    if not isinstance(fragment, str) or not fragment.strip():
+        raise ValueError('check fragment')
+    synthetic = spec is None
+    if synthetic:
+        spec = synthetic_contract(fragment)
     if (type(result) is not dict or set(result) - {'proposals', 'question'}
             or type(result.get('proposals')) is not list):
         raise ValueError('check result')
     fields = set()
     for row in result['proposals']:
         if (type(row) is not dict or set(row) != {'field', 'value', 'quote', 'source_start', 'source_end'}
-                or row['field'] not in ('price', 'volume', 'vat') or row['field'] in fields
-                or type(row['value']) not in ((str,) if row['field'] == 'vat' else (int, float))
-                or not supported(fragment, row['value'], row['source_start'], row['source_end'], row['quote'],
-                                 field=row['field'])):
+                or row['field'] != spec['key'] or row['field'] in fields
+                or not _valid_scalar(spec, row['value'])):
             raise ValueError('unsupported proposal')
+        start, end, quote = row['source_start'], row['source_end'], row['quote']
+        if synthetic:
+            if not supported(fragment, row['value'], start, end, quote, field=row['field']):
+                raise ValueError('unsupported proposal')
+        else:
+            # A model cannot drop part of a number, a negation, a unit or an alternative.
+            if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(fragment)
+                    or fragment[start:end] != quote or fragment[:start].strip()
+                    or fragment[end:].strip(' .!')):
+                raise ValueError('unsupported quote')
+            verify_quote(spec, row['value'], quote, at=at, timezone=timezone)
         fields.add(row['field'])
     if 'question' in result:
         q = result['question']
-        if (type(q) is not dict or set(q) != {'field', 'text'} or q['field'] != 'unit'
-                or type(q['text']) is not str or not re.fullmatch(
-                    r'(?:Цена|Стоимость) (?:за тонну или за партию|за тонну или партию)\?', q['text'])):
+        allowed = spec.get('questions', ()) if synthetic else [spec.get('question')]
+        if (type(q) is not dict or set(q) != {'field', 'text'}
+                or q['field'] != spec.get('clarification', spec['key'])
+                or type(q['text']) is not str or q['text'] not in allowed):
             raise ValueError('unsupported clarification')
     return result
 
@@ -315,10 +342,10 @@ class DeepSeekClient:
         return self._timeout
 
     def request_check(self, payload, *, control=None):
-        return self._request(payload, _CHECK, control)
+        return self._request(payload, _check_prompt(payload), control)
 
     def request_clarify(self, payload, *, control=None):
-        return self._request(payload, _CHECK + ' Проверь необходимость уточнения единицы.', control)
+        return self._request(payload, _check_prompt(payload) + ' Проверь необходимость уточнения единицы.', control)
 
     def _request(self, payload, instruction, control=None):
         deadline = monotonic() + self._timeout

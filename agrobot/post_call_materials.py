@@ -9,7 +9,7 @@ import json
 import re
 
 from . import evidence
-from .facts import _ASSENT, _KEY_FIELDS, _LINK, _normalize, _speech, _verify_scalar
+from .facts import _ASSENT, _LINK, _normalize, _speech, _literal, _spoken as requires_readback
 from .schema import validate_card
 
 
@@ -150,7 +150,7 @@ def _belongs(obj, packet):
             and _same(obj.get('scope', packet['scope']), packet['scope']))
 
 
-def _observation(packet, address, fact):
+def _observation(packet, address, fact, schema):
     """Find a sealed observation for this exact value, unit, field and position."""
     source = fact.get('source')
     if type(source) is not dict or not source or not _belongs(source, packet):
@@ -175,7 +175,7 @@ def _observation(packet, address, fact):
                 or not _match(event, dict(campaign_id=packet['scope']['campaign_id'], line_id=packet['line_id'],
                                           session_id=packet['session_id']))):
             continue
-        if status == 'confirmed' and address[2] in _KEY_FIELDS:
+        if status == 'confirmed' and requires_readback({'schema': schema}, event):
             if (not all(k in source and _match(event, {k: source[k]}) for k in (*_LINK, 'answer'))
                     or not any(_match(q, dict(_pick(event, _LINK), attempt_id=packet['attempt_id'],
                                               event_id=eid, status='processed', outcome='answered'))
@@ -210,7 +210,7 @@ def _spoken(lines, packet, source, role):
                 revision=revision, quote=source['quote'])
 
 
-def _proof(lines, packet, event, address):
+def _proof(lines, packet, event, address, schema):
     statement = event['source']
     try:
         first = _spoken(lines, packet, statement, 'statement')
@@ -218,8 +218,9 @@ def _proof(lines, packet, event, address):
             return None
         if event['kind'] != 'confirmed':
             return first
-        if address[2] not in _KEY_FIELDS:
-            _verify_scalar(event['value'], statement['quote'])
+        state = dict(packet.get('facts_state') or {}, schema=schema)
+        if not requires_readback(state, event):
+            _literal(state, event)
             return first
         answer = event['answer']
         second = _spoken(lines, packet, answer, 'answer')
@@ -238,8 +239,8 @@ def _origin(db, actor, row, aid, cache):
                 not previous['ended_at'] or not row['started_at']
                 or datetime.fromisoformat(previous['ended_at']) > datetime.fromisoformat(row['started_at']))):
             raise PermissionError('Недоступная попытка-источник')
-        packet, _, _, _ = _sealed(db, previous)
-        cache[aid] = packet, evidence._entries(db, aid, 'utterances')
+        packet, _, _, schema = _sealed(db, previous)
+        cache[aid] = packet, evidence._entries(db, aid, 'utterances'), schema
     return cache[aid]
 
 
@@ -253,14 +254,14 @@ def _attach(db, actor, row, cache, path, address, cell, fact):
     if type(aid) is not str or not aid.strip():
         return
     try:
-        packet, lines = _origin(db, actor, row, aid, cache)
+        packet, lines, schema = _origin(db, actor, row, aid, cache)
     except PermissionError:
         # A visible value cannot grant the right to open a different run's recording.
         return
     captured = (packet.get('facts_state') or packet).get('facts', {}).get(path, {})
     if not _match(captured, _pick(fact, ('value', 'unit', 'confirmation', 'source'))):
         return
-    eid = _observation(packet, address, fact)
+    eid = _observation(packet, address, fact, schema)
     if eid is None:
         return
     if aid != row['attempt_id']:
@@ -271,7 +272,7 @@ def _attach(db, actor, row, cache, path, address, cell, fact):
             return
     event = _observations(packet)[0][eid]
     cell['observation'] = dict(attempt_id=aid, packet_id=packet['event_id'], event_id=eid)
-    cell['source'] = _proof(lines, packet, event, address)
+    cell['source'] = _proof(lines, packet, event, address, schema)
     if fact['confirmation'] == 'confirmed':
         cell['status'] = 'confirmed' if cell['source'] else 'pending_evidence'
 
@@ -283,7 +284,7 @@ def _refresh(db, actor, row, card):
         if not ref:
             continue
         try:
-            packet, lines = _origin(db, actor, row, ref['attempt_id'], cache)
+            packet, lines, schema = _origin(db, actor, row, ref['attempt_id'], cache)
         except PermissionError:
             cell.pop('observation')
             cell['source'] = None
@@ -293,7 +294,7 @@ def _refresh(db, actor, row, card):
         event = _observations(packet)[0].get(ref['event_id'])
         evidence._check(packet['event_id'] == ref['packet_id'] and event and _address(event) == address
                         and _match(event, _pick(cell, ('value', 'unit'))), 'Изменилось наблюдение')
-        cell['source'] = _proof(lines, packet, event, address)
+        cell['source'] = _proof(lines, packet, event, address, schema)
         if cell['status'] in ('confirmed', 'pending_evidence'):
             cell['status'] = 'confirmed' if cell['source'] else 'pending_evidence'
     card['materials'] = evidence.material_refs(db, actor, row['attempt_id'])
@@ -302,14 +303,14 @@ def _refresh(db, actor, row, card):
     return card
 
 
-def _import_source(db, row, field, cell, fact):
+def _import_source(db, row, field, cell, fact, kind=None):
     """Resolve the first accepted import of this value, independently for each contact field."""
     source = fact.get('source')
     key = 'phone' if field == 'phone_e164' else field
     value = cell['value']
-    if (key not in ('enterprise', 'phone', 'timezone') or type(value) is not str or not value.strip()
+    if (type(value) not in (str, int, float, bool) or type(value) is str and not value.strip()
             or fact.get('confirmation') not in ('confirmed', 'imported')
-            or not _same(fact.get('value'), value) or fact.get('unit') is not None or cell['unit'] is not None
+            or not _same(fact.get('value'), value) or not _same(fact.get('unit'), cell['unit'])
             or type(source) is not dict or source.get('kind', 'import') != 'import'
             or source.keys() - {'import_id', 'row_number', 'kind', 'origin'}
             or type(source.get('row_number')) is not int or source['row_number'] < 2
@@ -317,37 +318,42 @@ def _import_source(db, row, field, cell, fact):
         return
     # A later import can fill an empty time zone without becoming the source of the
     # enterprise or phone. Match post_call._import_sources in order of application.
-    receipt = db.execute('''SELECT p.import_id,p.source,r.value FROM import_previews p
+    receipts = db.execute('''SELECT p.import_id,p.source,r.value FROM import_previews p
                          JOIN import_events e USING(import_id) JOIN json_each(e.receipt,'$.rows') r
                          WHERE p.owner_id=? AND p.campaign_id=? AND e.kind='import_applied'
                          AND json_extract(e.receipt,'$.import_id')=p.import_id
                          AND json_extract(e.receipt,'$.source')=p.source
                          AND json_extract(r.value,'$.status')='accepted'
                          AND json_extract(r.value,'$.contact_id')=?
-                         AND json_extract(r.value,'$.phone')=? AND json_extract(r.value,?)=?
-                         ORDER BY e.rowid,r.key LIMIT 1''',
-                         (row['owner_id'], row['campaign_id'], row['contact_id'], row['phone_e164'],
-                          '$.' + key, value)).fetchone()
-    if receipt is None:
-        return
-    batch, origin, raw = receipt
+                         AND json_extract(r.value,'$.phone')=?
+                         ORDER BY e.rowid,r.key''',
+                         (row['owner_id'], row['campaign_id'], row['contact_id'], row['phone_e164']))
     expected = dict(contact_id=row['contact_id'], row_number=source['row_number'],
                     phone=row['phone_e164'], status='accepted', errors={})
-    imported = json.loads(raw)
-    if (batch == source['import_id'] and origin == source.get('origin', origin)
-            and _match(imported, expected) and _match(imported, {key: value})):
-        cell.update(status='imported', source=dict(kind='import', import_id=batch,
-                                                  row_number=source['row_number'], origin=origin))
+    for batch, origin, raw in receipts:
+        imported = json.loads(raw)
+        # Do not interpolate a campaign key into a JSON path; 0 and false are distinct.
+        values = imported if key in ('enterprise', 'phone', 'timezone') else imported.get('fields', {})
+        if kind and values is not imported and imported.get('field_types', {}).get(key) != kind:
+            continue
+        if not _match(values, {key: value}) or imported.get('field_units', {}).get(key) != cell['unit']:
+            continue
+        if (batch == source['import_id'] and origin == source.get('origin', origin)
+                and _match(imported, expected)):
+            cell.update(status='imported', source=dict(kind='import', import_id=batch,
+                                                      row_number=source['row_number'], origin=origin))
+        break
 
 
 def _project_materials(db, actor, row, schema, values, facts, cache):
     """Resolve the actual Post-Call fields before attaching the decision metadata."""
     card = project_fields(schema, values, facts)
+    types = {f['key']: f['type'] for f in schema['fields']}
     for path, address, cell in _cells(card):
         fact = facts.get(path, {})
         source = fact.get('source')
         if address[0] is None and type(source) is dict and 'import_id' in source:
-            _import_source(db, row, path, cell, fact)
+            _import_source(db, row, path, cell, fact, types[path])
         else:
             _attach(db, actor, row, cache, path, address, cell, fact)
         if fact.get('history'):
@@ -447,7 +453,7 @@ def bind_post_call(db, actor, packet, projection, result):
         return prior
 
     _applied_card(db,row,result)
-    cache = {row['attempt_id']: (saved, evidence._entries(db, row['attempt_id'], 'utterances'))}
+    cache = {row['attempt_id']: (saved, evidence._entries(db, row['attempt_id'], 'utterances'), schema)}
     card = _project_materials(db, actor, row, schema, projection['card'], projection['facts'], cache)
     card.update(_pick(result, (*_META, 'event_id', 'packet_id', 'version', 'axes', 'versions')))
     card.update(result['axes'])

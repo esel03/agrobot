@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from .knowledge import _invalid_number, _unique_object
 from .reference_facts import answers_request, claims
+from .source_lookup import compatible_lookup, http_lookup
 
 
 _MONTHS = {
@@ -208,6 +209,8 @@ def _fact(name, value):
 
 
 def compatible(row, references):
+    if 'lookup_key' in row:
+        return compatible_lookup(row, references)
     if 'resource' not in row:
         facts = claims(row['fragment'])
         for other in references:
@@ -364,6 +367,9 @@ def _request_address(params, inputs):
 
 
 def rest_reference(body, tool, inputs, text, call_id, secrets, *, binding=None):
+    if 'lookup' in tool:
+        payload = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_object, parse_constant=_invalid_number)
+        return http_lookup(payload, tool, inputs, text, call_id, secrets, binding)
     request = _request_address(tool['params'], inputs)
     expected = binding if binding is not None else _expected(request, text)
     payload = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_object, parse_constant=_invalid_number)

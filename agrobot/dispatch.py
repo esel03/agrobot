@@ -11,6 +11,8 @@ from uuid import uuid4
 from .attempts import AttemptStore, _admit, _authorized, mark_dispatched
 from .commands import _contact, _id, utc
 from .dialog_plan import _current, _version
+from .imports import imported_fields, initial_fields
+from .schema import validate_card
 from .phones import normalize_phone
 from .publication import check_publication
 from .scheduler import _owner_time, _saved_policy, dispatch_ready, tick
@@ -219,21 +221,30 @@ def _denied(reason, version=None):
     return dict(outcome=reason, reason=reason, version=version, event_id=None, attempt_id=None)
 
 
-def _publication(db, scope, snapshot, params, contact, live, did_error):
+def _publication(db, scope, snapshot, params, contact, live, did_error, *, reserved=None):
     if type(live) is not LiveRights:
         return 'rights'
     view = snapshot.copy()
     view.pop('snapshot_id')
-    reserved = view.pop('kb_versions', None)
+    kb_versions = view.pop('kb_versions', None)
     if (view['campaign_id'] != scope['campaign_id'] or view['manager_id'] != params.get('manager_id')
             or view['did'] != params.get('did')):
         return 'binding'
-    for field in view['blocks']['schema']['fields']:
-        if field.get('required_before_call'):
-            name = field['key']
-            value = contact['phone_e164'] if name == 'phone' else dict(contact).get(name)
-            if not _id(value):
+    schema = view['blocks']['schema']
+    supplied = imported_fields(db, scope['owner_id'], scope['campaign_id'], contact['contact_id'], schema)
+    pinned = (reserved or {}).get('card', {}).get('fields', {})
+    # A later import cannot silently change the input of an existing reservation.
+    for spec in schema['fields']:
+        key = spec['key']
+        if spec.get('required_before_call') and key not in ('enterprise', 'timezone', 'phone', 'phone_e164'):
+            if (not isinstance(pinned, dict) or key not in supplied or type(pinned.get(key)) is not type(supplied[key])
+                    or pinned.get(key) != supplied[key]):
                 return 'required_field'
+    try:
+        if not validate_card(schema, initial_fields(schema, contact, supplied))['can_call']:
+            return 'required_field'
+    except ValueError:
+        return 'required_field'
     try:
         for number in (contact['phone_e164'], view['did']):
             if number != normalize_phone(number):
@@ -241,7 +252,7 @@ def _publication(db, scope, snapshot, params, contact, live, did_error):
         rights = live(scope.copy())
     except (ValueError, KeyError, OSError):
         return 'unconfirmed'
-    return check_publication(db, scope['owner_id'], view, reserved, rights, did_error=did_error)
+    return check_publication(db, scope['owner_id'], view, kb_versions, rights, did_error=did_error)
 
 
 def _compatible_delivery(published, delivery, params):
@@ -402,7 +413,8 @@ class DispatchStore(AttemptStore):
 
         def verify_line():
             ari = isinstance(self._adapter, AriAdapter)
-            denial = _publication(db, scope, snapshot, params, contact, self._live, _DID_ERROR if ari else None)
+            denial = _publication(db, scope, snapshot, params, contact, self._live, _DID_ERROR if ari else None,
+                                  reserved=json.loads(job['snapshot']))
             if denial or not ari:
                 return denial
             if (not transfer or not self._adapter.matches(self._database, params)

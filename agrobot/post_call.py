@@ -26,7 +26,7 @@ _BINDING = (*completion._KEY, 'reservation_version', 'contact_id', 'manager_id',
 # Эти имена принадлежат проекции запуска, но не запрещены в схеме кампании.
 _CARD_META = {'line', 'stage', 'action', 'activity', 'contact_id', 'card_version', 'decision_id', 'json_ref',
               'rule_id', 'reason', 'urgent', 'callback_at', 'time_agreement', 'stop_requested', 'violation',
-              'facts', 'questions', 'lot_bindings', 'missing', 'complete', 'conflicts', 'schema_fields'}
+              'facts', 'questions', 'lot_bindings', 'missing', 'complete', 'conflicts', 'schema_fields', 'fields'}
 
 
 def _receipt(event):
@@ -90,19 +90,27 @@ def accept(db, actor, packet):
     return receipt
 
 
-def _import_sources(db, row, contact):
+def _import_sources(db, row, contact, schema=None):
     # Повторный импорт может дополнить только один реквизит. Ссылка нужна
     # на первую принятую строку с этим значением, а не последний preview.
     sources = {}
+    specs = {f['key']: f for f in schema['fields']} if schema else {}
     for key, raw in db.execute('''SELECT e.import_id, r.value FROM import_previews p
             JOIN import_events e USING(import_id) JOIN json_each(e.receipt,'$.rows') r
-            WHERE p.owner_id=:owner_id AND p.campaign_id=:campaign_id
+            WHERE p.owner_id=:owner_id AND p.campaign_id=:campaign_id AND e.kind='import_applied'
+              AND json_extract(e.receipt,'$.import_id')=p.import_id AND json_extract(e.receipt,'$.source')=p.source
               AND json_extract(r.value,'$.contact_id')=:contact_id
               AND json_extract(r.value,'$.phone')=:phone_e164
               AND json_extract(r.value,'$.status')='accepted' ORDER BY e.rowid''', row):
         imported = json.loads(raw)
         for field, value in contact.items():
-            if value is not None and imported.get(field) == value:
+            name = 'phone' if field == 'phone_e164' else field
+            data = imported if name in ('phone', 'enterprise', 'timezone') else imported.get('fields', {})
+            if schema and data is not imported and (
+                    imported.get('field_units', {}).get(name) != specs.get(field, {}).get('unit')
+                    or imported.get('field_types', {}).get(name) != specs.get(field, {}).get('type')):
+                continue
+            if value is not None and type(data.get(name)) is type(value) and data[name] == value:
                 sources.setdefault(field, dict(import_id=key, row_number=imported['row_number']))
     return sources
 
@@ -140,8 +148,11 @@ def _projection_inputs(db, row):
     schema = view['blocks']['schema']
     raw, enterprise, zone = db.execute('''SELECT a.card,c.enterprise,c.timezone FROM campaign_contacts c
         JOIN attempt_cards a USING(contact_id) WHERE a.run=:run AND c.contact_id=:contact_id''', row).fetchone()
-    contact = dict(enterprise=enterprise, phone=row['phone_e164'], timezone=zone)
-    sources = _import_sources(db, row, contact) if any(f['key'] in contact for f in schema['fields']) else {}
+    pinned = snapshot['card'].get('fields', {})
+    contact = {f['key']: pinned[f['key']] for f in schema['fields']
+               if f['type'] != 'array<object>' and f['key'] in pinned}
+    contact.update(enterprise=enterprise, phone=row['phone_e164'], timezone=zone)
+    sources = _import_sources(db, row, contact, schema) if any(f['key'] in contact for f in schema['fields']) else {}
     return dict(packet=packet, view=view, snapshot=snapshot, stored=json.loads(raw), contact=contact, sources=sources)
 
 
@@ -193,8 +204,8 @@ def _card(schema, stored, contact, sources):
         elif contact.get(key) is not None and key not in facts:
             if card.get(key) is None:
                 card[key] = contact[key]
-            if key in sources and card[key] == contact[key]:
-                facts[key] = dict(value=card[key], unit=None, confirmation='confirmed',
+            if key in sources and type(card[key]) is type(contact[key]) and card[key] == contact[key]:
+                facts[key] = dict(value=card[key], unit=field.get('unit'), confirmation='confirmed',
                                   source=sources[key], reason=None, clarifications=0, history=[])
     return validate_card(schema, card)['card'], facts
 
@@ -235,7 +246,7 @@ def _merge(packet, view, snapshot, stored, contact, sources):
     version, latest = base.get('card_version', 0), stored.get('card_version', 0)
     if not completion._number(version) or not completion._number(latest, version):
         raise ValueError('Неверная версия карточки')
-    before, initial = _card(schema, base, snapshot['contact'], sources)
+    before, initial = _card(schema, base, {**base.get('fields', {}), **snapshot['contact']}, sources)
     current, facts = _card(schema, stored, contact, sources)
     state, queue = packet['facts_state'], packet['question_state']
     if state is None and queue is None:
@@ -246,6 +257,11 @@ def _merge(packet, view, snapshot, stored, contact, sources):
                     missing=checked['missing'], complete=checked['complete'])
     if state is None:
         state = dict(attempt_id=packet['attempt_id'], questions=[], facts={})
+    # Resolve relative dates against the original call and the contact's admission
+    # snapshot. A new publication or a delayed replay must not shift an appointment.
+    clock = packet.get('started_at')
+    zone = snapshot['contact'].get('timezone') or packet.get('timezone') or view['blocks']['delivery'].get('timezone')
+    state = dict(state, started_at=clock, timezone=zone)
     old_rows, live_rows = _rows(before), _rows(current)
     card = deepcopy(current)
     rows = _rows(card)

@@ -37,7 +37,8 @@ def _validate_condition(fields, when):
         if op == 'any_null' and sep and any(f['key'] == column for f in field['fields']):
             return
     elif field and not sep:
-        if op == 'is_null' or (op == 'eq' and _valid_scalar(field, when['value'])):
+        if op == 'is_null' or (op == 'eq' and _valid_scalar(field, when['value'])
+                               and ('branch_values' not in field or when['value'] in field['branch_values'])):
             return
     raise ValueError(f'{path}: неверная ссылка, операция или тип значения')
 
@@ -96,7 +97,8 @@ def _matches(when, card):
     value = card.get(key)
     match when['op']:
         case 'eq':
-            return value == when['value']
+            return (isinstance(value, bool) == isinstance(when['value'], bool)
+                    and value == when['value'])
         case 'is_null':
             return value is None
         case 'empty_array':
@@ -109,20 +111,58 @@ def _first(rules, card):
     return next((r for r in rules if _matches(r['when'], card)), {})
 
 
+def _has_positions(positions):
+    return any(key != 'item_id' and value is not None and (not isinstance(value, str) or value.strip())
+               for row in positions or [] for key, value in row.items())
+
+
+def spoken_busy(funnel, card, *, reported, line):
+    """A technical indication cannot activate a rule for a spoken answer."""
+    if line not in ('answered', 'queued', None):
+        return False
+    if reported is True:
+        return True
+    if not funnel or not funnel.get('busy_rule_id'):
+        return False
+    return any(r['rule_id'] == funnel['busy_rule_id'] and _matches(r['when'], card)
+               for r in funnel.get('rules', ()))
+
+
 def _qualification(funnel, card, context, has_positions):
     rules = funnel.get('rules', [])
     busy_id = funnel.get('busy_rule_id')
-    busy = context.get('busy', False) or context.get('evening_requested', False)
+    busy = spoken_busy(funnel, card, reported=context.get('busy') or context.get('evening_requested'),
+                       line=context.get('technical_status'))
+    if busy and not busy_id and context.get('stage') is not None:
+        return {}, True
     selected = {}
+    prior = context.get('stage')
+    protected = False
     for rule in rules:
         if rule['rule_id'] == busy_id and rule['when']['op'] == 'eq':
-            busy = busy or _matches(rule['when'], card)
-            # Занятость влияет на действие, но не отменяет квалификацию по партиям.
-            if busy and not has_positions and not selected:
+            # Не понижаем ранее подтверждённый этап с более высоким приоритетом.
+            if busy and not selected:
+                if protected:
+                    return {}, True
+                if not has_positions:
+                    selected = rule
+        else:
+            protected |= prior == rule['stage']
+            if not selected and _matches(rule['when'], card):
                 selected = rule
-        elif not selected and _matches(rule['when'], card):
-            selected = rule
     return selected, busy
+
+
+def promise_stage(funnel, stage, *, busy, card=None, positions=None):
+    """Повторно применяем только опубликованный переход по реплике человека."""
+    if not busy or not funnel or not funnel.get('busy_rule_id'):
+        return stage
+    if stage is not None and stage not in _stages(funnel):
+        raise ValueError('context.stage')
+    card = card or {}
+    rows = card.get(funnel.get('positions_field')) or positions
+    rule, _ = _qualification(funnel, card, dict(stage=stage, busy=True), _has_positions(rows))
+    return rule.get('stage', stage)
 
 
 def _callback(slot):
@@ -193,8 +233,7 @@ def preview(schema, funnel, card, context) -> dict:
     # Молчание не даёт нового основания даже для правил is_null и empty_array.
     if line == 'answered' and context.get('qualify', True):
         positions = card.get(funnel.get('positions_field')) or []
-        has_positions = any(key != 'item_id' and value is not None and (not isinstance(value, str) or value.strip())
-                            for row in positions for key, value in row.items())
+        has_positions = _has_positions(positions)
         rule, busy = _qualification(funnel, card, context, has_positions)
         if not reason or has_positions:
             stage = rule.get('stage', stage)

@@ -4,6 +4,7 @@ import math
 import re
 from copy import deepcopy
 from datetime import datetime
+from .field_values import validate_metadata
 
 
 _FLAGS = {
@@ -13,8 +14,6 @@ _FLAGS = {
 }
 _TABLE = 'array<object>'
 SCALAR_TYPES = ('string', 'number', 'boolean', 'datetime', 'enum')
-OFFER_FIELDS = dict(product='string', volume='number', price='number', vat='enum',
-                    quality='string', shipment='string')
 
 
 def _nonblank(value):
@@ -46,6 +45,8 @@ def _check_fields(fields, prefix=''):
                 raise ValueError(f'{path}: неверные или повторяющиеся options')
         elif kind not in SCALAR_TYPES:
             raise ValueError(f'{path}: недопустимый type')
+        if kind in SCALAR_TYPES:
+            allowed.update(('confirmation', 'question', 'readback', 'unit_aliases', 'branch_values'))
         for name in field:
             if name not in allowed:
                 raise ValueError(f'{path}: неизвестное свойство {name}')
@@ -53,6 +54,10 @@ def _check_fields(fields, prefix=''):
                 raise ValueError(f'{path}: {name} должен быть boolean')
             if name in ('unit', 'label') and not isinstance(field[name], str):
                 raise ValueError(f'{path}: {name} должен быть строкой')
+    # Check references after validating every sibling, including forward references.
+    for field in fields:
+        if field['type'] in SCALAR_TYPES:
+            validate_metadata(field, fields, prefix + field['key'])
 
 
 def validate_schema(schema: dict) -> None:
@@ -118,7 +123,7 @@ def _check_rows(fields, rows, gaps, path):
         if not isinstance(row, dict):
             raise ValueError(f'{path}[{index}]: ожидается объект')
         item_id = row.get('item_id')
-        if not _nonblank(item_id) or item_id in seen:
+        if not _nonblank(item_id) or '/' in item_id or item_id in seen:
             raise ValueError(f'{path}[{index}]: неверный или повторный item_id')
         seen.add(item_id)
         _check_object(fields, row, gaps, f'{path}/{item_id}/')

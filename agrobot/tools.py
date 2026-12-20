@@ -6,6 +6,8 @@ from copy import deepcopy
 from ipaddress import ip_address
 from urllib.parse import parse_qsl, urlsplit
 
+from .source_lookup import lookup_binding, validate_lookup
+
 
 _FIELDS = ('id', 'skill', 'kind', 'mode', 'method', 'url', 'secret_ref', 'inputs',
            'params', 'result_paths', 'success_status', 'consent_required',
@@ -81,10 +83,16 @@ def _verification(policy):
 def validate_tool(tool):
     if not isinstance(tool, dict):
         raise ValueError('actions.tools')
+    if tool.get('kind') == 'knowledge':
+        if (tool.keys() != {'id', 'skill', 'kind', 'mode', 'inputs', 'lookup'}
+                or not all(_name(tool[key]) for key in ('id', 'skill'))):
+            raise ValueError('actions.tools.knowledge')
+        validate_lookup(tool)
+        return
     for field in _FIELDS:
         if field not in tool:
             raise ValueError(f'actions.tools.{field}')
-    if tool.keys() - set(_FIELDS) - {'verification'}:
+    if tool.keys() - set(_FIELDS) - {'verification', 'lookup'}:
         raise ValueError('actions.tools: неизвестное поле')
     for field in ('id', 'skill', 'success_status'):
         value = tool[field]
@@ -131,6 +139,8 @@ def validate_tool(tool):
         raise ValueError('retry_policy')
     if tool['conflict_policy'] not in ('stop', 'reconfirm'):
         raise ValueError('conflict_policy')
+    if 'lookup' in tool:
+        validate_lookup(tool)
 
 
 def validate_tools(tools):
@@ -156,7 +166,8 @@ def validate_tools(tools):
             if field not in policy:
                 continue
             route = declared.get(policy[field])
-            if not route or route['mode'] != 'read' or route['consent_required'] or route['method'] == 'HEAD':
+            if (not route or 'lookup' in route or route['mode'] != 'read'
+                    or route['consent_required'] or route['method'] == 'HEAD'):
                 raise ValueError('verification.' + field)
             paths = route['result_paths']
             key = policy['key_input']
@@ -182,6 +193,10 @@ def available_tools(skills, tools):
 def _request(tool, inputs):
     if not isinstance(inputs, dict) or inputs.keys() != set(tool['inputs']):
         raise ValueError('inputs')
+    if 'lookup' in tool:
+        lookup_binding(tool, inputs)
+        if tool['kind'] == 'knowledge':
+            return dict(kind='knowledge', source_id=tool['lookup']['source_id'], inputs=deepcopy(inputs))
     try:
         if json.loads(json.dumps(inputs, allow_nan=False)) != inputs:
             raise ValueError('inputs')
@@ -200,7 +215,7 @@ def authorize_tool(tool, skills, tools, inputs, *, consent=False, idempotency_ke
     validate_tool(tool)
     if tool not in available_tools(skills, tools):
         raise ValueError('tool: нет актуальной декларации или права skill')
-    if tool['consent_required'] and consent is not True:
+    if tool.get('consent_required') and consent is not True:
         raise ValueError('consent')
     request = _request(tool, inputs)
     if tool['mode'] == 'write':

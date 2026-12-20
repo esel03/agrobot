@@ -18,6 +18,7 @@ import time
 import wave
 
 from . import publication
+from .studio_collections import Conversations
 from .api_campaigns import Conflict, key, version
 from .api_queue import Queue
 from .api_studio_prices import PriceDesk
@@ -228,7 +229,14 @@ def _recognition_context(view):
     """Термины опубликованной отрасли подсказывают ASR лексику, а не фразу или ответ."""
     dialogue = view['blocks']['dialogue']
     words = [f['label'] for f in view['blocks']['schema']['fields'] if f.get('label')]
-    if view['template'] == 'agro':
+    if dialogue.get('collect'):
+        for field in view['blocks']['schema']['fields']:
+            for child in [field, *field.get('fields', [])]:
+                words.extend(child.get('options', []))
+                words.extend(child.get('branch_values', []))
+                words.extend(child.get('unit_aliases', []))
+                words.append(child.get('label', ''))
+    elif view['template'] == 'agro':
         words.extend(aliases.split()[0] for aliases in _CROPS.values())
     else:
         words.extend(('электроинструмент', 'перфоратор', 'шуруповёрт', 'бензопила', 'дрель',
@@ -357,7 +365,8 @@ def _answer(backend, brief, text, history, decision, stop, *, offer=None):
 class LocalStudio:
     """Прямые локальные движки. Загрузка только на старте доверенного процесса."""
 
-    def __init__(self, *, qwen_path=None, whisper_path=None, voices=None, voice_hashes=None, asr_workers=1):
+    def __init__(self, *, qwen_path=None, whisper_path=None, voices=None, voice_hashes=None, asr_workers=1, sources=None):
+        self.conversations = Conversations(sources)
         self.prices = PriceDesk(self, _publish_state, _CROPS)
         self.rentals = RentalSessions()
         self._active = {}
@@ -443,7 +452,10 @@ class LocalStudio:
                         raise Conflict('request_id: генерация отменена или истекло время ожидания')
                     if completed and commits:
                         for item in commits:
-                            self.rentals.commit(*item)
+                            if callable(item):
+                                item()
+                            else:
+                                self.rentals.commit(*item)
                 finally:
                     self._generation.release()
 
@@ -502,7 +514,7 @@ class LocalStudio:
                 prompt = 'Разговор на русском языке.'
                 if isinstance(topic, str) and re.fullmatch(r'[а-яёА-ЯЁ -]{3,48}', topic) and topic.strip():
                     prompt += ' Тема разговора — ' + topic.casefold().strip() + '.'
-                if view['template'] == 'agro':
+                if view['template'] == 'agro' and not view['blocks']['dialogue'].get('collect'):
                     # Короткие названия легко теряются в связной речи. Даём Whisper
                     # весь отраслевой словарь независимо от вопроса и состава прайса.
                     # Исходная расшифровка остаётся дословным результатом движка.
@@ -534,12 +546,26 @@ class LocalStudio:
 
     def dialogue(self, service: Queue, cid, text, config_version, history=None, request_id=None,
                  price_approval=None, check_stock=False, rental_session=None, rental_version=None,
-                 rehearsal=False, manager_version=None):
-        view = _publish_state(service, cid, config_version)
+                 rehearsal=False, manager_version=None, collection_id=None, collection_version=None,
+                 correction=None):
+        def current():
+            return _publish_state(service, cid, config_version)
+        def live():
+            return _publish_state(service, cid, service.campaign(cid)['published_version'])
+        if collection_id is not None:
+            view = self.conversations.pinned(service, cid, collection_id, collection_version, config_version)
+            # Pinned conversations keep their questions, never a revoked permission.
+            service.campaign(cid)
+        else:
+            view = current()
+            if collection_version is not None or correction is not None:
+                raise Conflict('collection_id: требуется действующая карточка')
         if self._llm is None:
             raise StudioUnavailable
         if type(rehearsal) is not bool:
             raise ValueError('rehearsal: укажите режим проверки')
+        if collection_id is not None and rehearsal:
+            raise Conflict('collection_id: начните отдельную репетицию')
         if rehearsal or manager_version is not None:
             version(view['manager_version'], manager_version)
         if rehearsal and (check_stock is not False or any(
@@ -552,7 +578,7 @@ class LocalStudio:
         if rental_session is not None and price_approval is not None:
             raise ValueError('rental_session: выбор прайса недоступен для карточки проката')
         text = _text(text)
-        rows = _history([] if history is None else history)
+        rows = _history([] if collection_id is not None or history is None else history)
         rid = _identity(request_id if request_id is not None else key())
         if rehearsal:
             start = time.monotonic()
@@ -574,6 +600,18 @@ class LocalStudio:
                             elapsed_ms=round((time.monotonic() - start) * 1000),
                             warnings=['Репетиция по опубликованному сценарию. Без справок, операций и звонков.'],
                             references=[], operations=[], dial=False, **details)
+        if view['blocks']['dialogue'].get('collect') or collection_id is not None:
+            if check_stock or price_approval is not None or rental_session is not None or rental_version is not None:
+                raise Conflict('collection_id: смешение разных карточек запрещено')
+            commits = []
+            start = time.monotonic()
+            with self._turn((service.owner, cid, rid), commits=commits) as stop:
+                answer, commit = self.conversations.turn(
+                    service, cid, view, text, rid, collection_id, collection_version, correction,
+                    self._llm.backend, stop, live)
+                commits.append(commit)
+                return dict(answer, model=self._llm.capabilities()['model'],
+                            elapsed_ms=round((time.monotonic() - start) * 1000))
         brief = _brief(view)
         allowed = set(view['profile']['skills']) & set(service.skills)
         tools = available_tools(allowed, view['blocks']['actions']['tools'])
