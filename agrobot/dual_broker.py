@@ -6,7 +6,7 @@ import re
 import socket
 from socketserver import BaseRequestHandler, ThreadingUnixStreamServer
 import struct
-from threading import BoundedSemaphore, Thread, Timer
+from threading import BoundedSemaphore, Thread, Timer, Event
 from time import time, monotonic
 
 from .data_policy import dual_project
@@ -67,6 +67,20 @@ def _instruction(name, payload):
     return _INSTRUCTION
 
 
+def _watch(controller, args, control, done):
+    """The guest can withdraw a single task without revoking the whole operation."""
+    try:
+        with closing(controller.connect()) as db:
+            db.execute('PRAGMA busy_timeout=100')
+            while not done.wait(.05):
+                if not db.execute("SELECT 1 FROM dual_jobs WHERE owner=? AND purpose=? AND request_alias=? "
+                                  "AND state='pending' AND deadline>?", (*args, time())).fetchone():
+                    control.cancel()
+                    return
+    except Exception:
+        control.cancel()
+
+
 def _relay(controller, message):
     if (set(message) != {'schema_version','operation','request_alias','data'}
             or type(message['schema_version']) is not int or message['schema_version'] != 1
@@ -111,11 +125,15 @@ def _relay(controller, message):
     timer = Timer(control.remaining(),control.cancel)
     timer.daemon = True
     timer.start()
+    done = Event()
+    observer = Thread(target=_watch, args=(controller,args,control,done),daemon=True)
+    observer.start()
     try:
         client = DeepSeekClient('https://api.deepseek.com/chat/completions', controller._key, timeout=remaining)
         result = client.request_dual(message,instruction,control=control)
         return dict(message=result, usage=control.usage)
     finally:
+        done.set()
         timer.cancel()
 
 
