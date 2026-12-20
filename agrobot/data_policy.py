@@ -137,3 +137,99 @@ def filter_outbound(mode, purpose, payload, *, permissions, provenance, prior_di
     if not clean:
         return deny('not_whitelisted')
     return dict(allowed=True, reason='synthetic', payload=clean, filter_version=FILTER_VERSION)
+
+
+# Независимый протокол. Старые правила filter_outbound остаются закрытыми.
+_DUAL_KEYS = {
+    'profile_draft': 'description role style language',
+    'call_plan': 'goal stage purpose preferences fields branches',
+    'turn_review': 'plan_revision turn_revision turn_alias text open known previous',
+    'call_review': 'turns fields confirmations open partial',
+}
+_DUAL_NESTED = {
+    'preferences': 'role style instructions',
+    'fields': 'field item_alias status reason unit label required confirmation question value',
+    'branches': 'field item_alias op value action',
+    'known': 'field item_alias value unit',
+    'previous': 'turn_alias text',
+    'turns': 'turn_alias text role revision',
+    'open': 'field item_alias reason',
+    'confirmations': 'field item_alias turn_alias value unit',
+}
+_RESTRICTED = re.compile(
+    r'@|https?[:/]|www\.|(?:\+?\d[\s().-]*){7}|(?:sk-|bearer |password|token|key=|BEGIN .*KEY)|'
+    r'\b(?:зовут|телефон\w*|фамили\w*|паспорт\w*|почт\w*|парол\w*|адрес\w*|ооо|зао|оао|ип|улиц\w*|ул\.|дом|квартир\w*|инн|снилс|служебн\w*|секрет\w*|email|company|recipient_id)\b|'
+    r'[0-9a-f]{24,}|[\x00-\x08\x0b-\x1f]', re.I)
+_PATH = re.compile(r'[a-z][a-z0-9_]{0,47}(?:\.[a-z][a-z0-9_]{0,47})?')
+_DENY_KEYS = set('name phone e164 organization email audio address enterprise notes note contact secret '
+                 'recipient company key password token fullname transcript id manager'.split())
+
+
+def dual_field(value):
+    return (type(value) is str and bool(_PATH.fullmatch(value))
+            and not _DENY_KEYS.intersection(re.split('[._]', value)))
+
+
+def dual_project(operation, payload, options, vocabulary=()):
+    """Reject ambiguous redaction. Source offsets always refer to the unchanged fragment."""
+    import json
+    from math import isfinite
+
+    def reject():
+        raise ValueError('export_denied')
+
+    if (operation not in _DUAL_KEYS or type(payload) is not dict
+            or set(payload) != set(_DUAL_KEYS[operation].split())
+            or len(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()) > 32768):
+        reject()
+    fields = set(options['fields'])
+    if options['mode'] not in ('CLOUD_SYNTHETIC', 'CLOUD_AUTHORIZED') or not options['enabled']:
+        reject()
+
+    def scalar(key, value):
+        if key == 'field':
+            if not dual_field(value) or value not in fields:
+                reject()
+            return
+        if key in ('turn_alias', 'item_alias'):
+            if value is not None and (type(value) is not str or not re.fullmatch('[a-zA-Z][a-zA-Z0-9_-]{0,23}', value)):
+                reject()
+            return
+        if key in ('role', 'style', 'instructions', 'description', 'language', 'goal', 'purpose', 'stage', 'text'):
+            if key == 'role' and operation == 'call_review':
+                if value != 'subscriber':
+                    reject()
+                return
+            if type(value) is not str or (value and key not in fields):
+                reject()
+        if value is None or type(value) is bool:
+            return
+        if type(value) in (float, int):
+            if not isfinite(value) or abs(value) >= 1_000_000:
+                reject()
+            return
+        if type(value) is not str or len(value) > 4000 or _RESTRICTED.search(value):
+            reject()
+        if options['mode'] == 'CLOUD_AUTHORIZED' and value:
+            # Unknown free text is never sent. Explicit approved expressions are
+            # exact strings, not regexes. Numeric fragments keep the same offsets.
+            if (value not in vocabulary and not _FRAGMENT.fullmatch(value.lower())
+                    and not re.fullmatch(r'[0-9]{1,6}(?:[.,][0-9]{1,2})?', value)):
+                reject()
+
+    for key, value in payload.items():
+        if key not in _DUAL_NESTED:
+            scalar(key, value)
+            continue
+        rows = [value] if key == 'preferences' else value
+        if type(rows) is not list or len(rows) > 128:
+            reject()
+        allowed = set(_DUAL_NESTED[key].split())
+        for row in rows:
+            if type(row) is not dict or set(row) - allowed:
+                reject()
+            if key not in ('preferences', 'previous', 'turns') and 'field' not in row:
+                reject()
+            for name, val in row.items():
+                scalar(name, val)
+    return json.loads(json.dumps(payload, allow_nan=False))
