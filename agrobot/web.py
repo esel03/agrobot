@@ -46,7 +46,7 @@ def _studio_body(request, body, required, optional=()):
 
 
 def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None, studio=None, allow_training=False,
-               allow_stock=False, executor=None):
+               allow_stock=False, executor=None, dual=None, dual_config=None):
     """Файл SQLite, идентификатор владельца и разрешения задаёт доверенный процесс."""
     if str(db_path) == ':memory:':
         raise ValueError('Требуется файл базы данных')
@@ -56,6 +56,20 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
         if (type(executor) is not AutonomousQueue or executor.owner != owner_id
                 or executor.path != Path(db_path).resolve(strict=True)):
             raise ValueError('Исполнитель другой базы или другого владельца')
+    from .dual import Dual
+    if dual is not None and dual_config is not None:
+        raise ValueError('Укажите один источник разрешений')
+    bound = getattr(executor, '_dual', None)
+    if dual is None and dual_config is None:
+        dual = bound
+    if dual is None:
+        dual = Dual(db_path, owner_id, config=dual_config)
+    if (type(dual) is not Dual or dual.owner != owner_id or dual.path != Path(db_path).resolve()
+            or bound is not None and bound is not dual):
+        raise ValueError('Второй контур другого владельца или базы')
+    if executor is not None:
+        executor._dual = dual
+    service.dual = dual
     if studio is None:
         studio = LocalStudio()
     if not isinstance(studio, LocalStudio):
@@ -192,7 +206,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
             if name not in FONTS:
                 raise PermissionError
             return Response(FONTS[name], media_type='font/woff2')
-        if name not in ('app.js', 'style.css'):
+        if name not in ('app.js', 'style.css', 'dual_profile.js', 'dual_profile.css'):
             raise PermissionError
         return FileResponse(_STATIC / name)
 
@@ -413,4 +427,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
             code, headers, body = training.audio(cid, sid, track_id, request.headers.get('range'))
             return Response(body, status_code=code, media_type='audio/wav', headers=headers)
 
+    from .dual_profile import install_profile
+    app.state.dual = dual
+    install_profile(app, service, studio, dual)
     return app

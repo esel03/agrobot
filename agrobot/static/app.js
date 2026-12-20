@@ -793,6 +793,7 @@ if(!S.c){
     const profile=S.page===0;
     root.innerHTML=`${head(esc(S.manager.name),profile?formButtons():button('tree','Выбрать кампанию','team'),'Профиль ИИ-менеджера')}<div class="legacy">${profile?configuration():empty('Выберите кампанию','Откройте её в списке менеджеров или создайте новую.',button('new-campaign','Создать кампанию','plus',S.manager.id,'primary'))}</div>`;
     if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
+    if(profile)window.managerAssistant?.mount();
     return;
   }
   root.innerHTML=[editorPage,queuePage,resultsUI,journalUI][S.page]();
@@ -996,6 +997,7 @@ function configuration(){
     panel('Представление',grid(field('p.identity.name','Имя')+field('p.identity.organization','Организация')+
       field('p.identity.position','Должность')+field('p.role','Роль')+field('p.instructions','Базовые инструкции','area',[],'','wide')),
       'Общие настройки действуют во всех кампаниях этого менеджера после публикации.')+
+    '<div id="manager-assistant"></div>'+
     panel('Голос и речь',grid(voiceField()+field('p.language','Язык')+field('p.style','Стиль')+
       field('p.pace','Темп')+field('p.pronunciation','Произношение','area',[],'','wide'))+profileVoice())+
     panel('Общие знания и права',field('p.knowledge_base','База знаний','area')+'<h3>Навыки</h3>'+checks('p.skills',S.tree.skills)+
@@ -1695,6 +1697,7 @@ async function previewPublish(field_mapping,target=null){
     Object.entries(data||{}).map(([k,v])=>`<details><summary>${esc(namesById(k))}</summary>${details(v)}</details>`).join('');
   dialog('Публикация кампании',`<p>«${esc(S.c.name)}» · черновик ${esc(S.c.version)} · профиль ${esc(payload.manager_version)}</p>
     ${target?`<p><strong>${esc(S.manager.name)} → ${esc(target.name)}</strong></p><p>После подтверждения назначение и параметры будут опубликованы вместе.</p>`:''}
+    ${window.managerAssistant?.layers(preview.profile_layers)||''}
     <h3>Затронутые кампании</h3>${details(list(preview.affected).map(namesById))}
     <h3>Затронутые задания</h3>${target&&review.length?'<p>Незавершённые планы будут остановлены и переданы на разбор. Новые задания получит выбранный менеджер.</p>':''}
     ${details(review.length?reviewList:preview.affected_jobs||[])}
@@ -2466,6 +2469,10 @@ const qContacts=()=>list(S.queue?.contacts);
 const qSelected=()=>qContacts().filter(c=>!c.blocked&&S.checked.has(c.contact_id));
 const qNoDial=()=>S.tree.studio?.dial===true?'Внешний набор доступен':'Внешний набор выключен';
 const qLabels=new Map([
+  ['review_no_questions','Цель уже достигнута · требуется проверка'],['plan_expired','Срок плана истёк'],
+  ['plan_card_changed','Изменилась карточка'],['plan_publication_changed','Изменилась публикация'],
+  ['plan_revoked','Разрешение на планирование отозвано'],['invalid_card','Проверьте карточку'],
+  ['plan_version','План устарел'],['plan_invalid','План не прошёл проверку'],
   ['run_start','Начало запуска'],['run_end','Окончание запуска'],['due_at','Срок задания'],
   ['busy_minutes','Повтор при занятости'],['no_answer_minutes','Повтор при недозвоне'],
   ['recheck_pending','Повторная проверка'],['agreement_mismatch','Нужно уточнить договорённость'],
@@ -2476,7 +2483,8 @@ const qLabels=new Map([
   ['forbidden','Запрет звонка'],['timezone','Часовой пояс'],['finished','Завершено'],
   ['dialog_plan','План разговора'],['conflict_at','Конфликт расписания']
 ]);
-const qWord=value=>qLabels.get(value)??word(value);
+const qWord=value=>String(value).endsWith(':individual_required')?
+  'Не получен обязательный индивидуальный план':qLabels.get(value)??word(value);
 function queuePage(){
   const view=S.tab==='limits'?'delivery':S.tab;
   const actions=view==='contacts'?qBtn('q-import','Импорт CSV','plus','btn main'):view==='delivery'?''

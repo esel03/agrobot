@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from . import api_assignment, drafts, funnel, knowledge, publication, schema, delivery
+from . import dual_profile, api_assignment, drafts, funnel, knowledge, publication, schema, delivery
 from .storage import begin_write, connect
 
 
@@ -157,6 +157,7 @@ class Editor:
         self.skills = list(('prices', 'availability', 'catalogue') if skills is None else skills)
         with self.db() as db:
             api_assignment.install(db)
+            dual_profile.install_schema(db)
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS web_campaigns(
                     owner_id TEXT, campaign_id TEXT, name TEXT NOT NULL, template TEXT NOT NULL,
@@ -304,12 +305,16 @@ class Editor:
                        AND ((? IS NULL AND manager_id=?) OR campaign_id=?))''',
                        (self.owner, self.owner, cid, mid, cid))
 
-    def edit_manager(self, mid, version_number, profile):
+    def edit_manager(self, mid, version_number, profile, *, _assistant=None):
         with self.db(True) as db:
             previous = self.manager(mid, db)
             version(previous['version'], version_number)
+            if _assistant is not None:
+                _assistant(db, previous)
+            data = self._profile(profile)
+            dual_profile.record_change(db, self.owner, previous, profile)
             db.execute('''UPDATE manager_drafts SET version=version+1,profile=?
-                          WHERE owner_id=? AND manager_id=?''', (self._profile(profile), self.owner, mid))
+                          WHERE owner_id=? AND manager_id=?''', (data, self.owner, mid))
             if previous['profile']['knowledge_base'] != profile['knowledge_base']:
                 _index(db, 'manager', mid, _manager_docs(profile), self._kb_version(db, 'manager', mid))
             self._invalidate(db, mid)
@@ -409,8 +414,10 @@ class Editor:
             self._invalidate(db, c['manager_id'], cid)
             return self.campaign(cid, db)
 
-    def edit_campaign(self, cid, version_number, name, blocks):
+    def edit_campaign(self, cid, version_number, name, blocks, *, _assistant=None):
         with self.db(True) as db:
+            if _assistant is not None:
+                _assistant(db)
             c = self.campaign(cid, db)
             version(c['version'], version_number)
             if c['template'] == 'blank' and (not isinstance(blocks, dict) or
@@ -474,6 +481,8 @@ class Editor:
             self._validate(cid, manager, c['blocks'])
             row = db.execute('SELECT version,profile FROM published_managers WHERE owner_id=? AND manager_id=?',
                              (self.owner, mid)).fetchone()
+            layers = dual_profile.publication_layers(
+                db, self.owner, mid, manager['profile'], c['blocks']['dialogue'], row)
             profiles = {}
             if not row or json.loads(row['profile']) != manager['profile']:
                 profiles[mid] = dict(expected_version=row[0] if row else 0, profile=manager['profile'])
@@ -483,7 +492,7 @@ class Editor:
         with closing(api_assignment.AssignmentStore(self.path)) as store:
             result = store.preview(self.owner, dict(managers=profiles, campaigns={cid: edit}), live)
         if result['blocked']:
-            return dict(result, affected=sorted(k for k in result['effective'] if k != mid))
+            return dict(result, affected=sorted(k for k in result['effective'] if k != mid), profile_layers=layers)
         if result['errors']:
             raise ValueError(result['errors'][0]['field'])
         with self.db(True) as db:
@@ -493,7 +502,7 @@ class Editor:
                 version(current[attr], c[attr])
             db.execute('INSERT INTO web_previews VALUES (?,?,?,?,?,?,?)',
                        (result['token'], self.owner, mid, cid, draft_version, manager_version, c['knowledge_version']))
-        return dict(result, affected=sorted(k for k in result['effective'] if k != mid))
+        return dict(result, affected=sorted(k for k in result['effective'] if k != mid), profile_layers=layers)
 
     def publish(self, cid, token, command_id):
         with self.db() as db:

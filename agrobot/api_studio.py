@@ -18,6 +18,7 @@ import time
 import wave
 
 from . import publication
+from .dual_profile import manager_context, select_situations
 from .studio_collections import Conversations
 from .api_campaigns import Conflict, key, version
 from .api_queue import Queue
@@ -127,15 +128,25 @@ def _publish_state(service, cid, expected):
         versions = publication.kb_pair(db, service.owner, view['manager_id'], cid)
         if publication.check_publication(db, service.owner, view, versions, service.live(db, draft, published=True)):
             raise Conflict('config_version: изменились права или справочники. Повторите публикацию')
+        # A description edited in another tab cannot switch a running call's channel rules.
+        if db.execute('''SELECT 1 FROM dual_profile_pins WHERE owner=? AND manager=? AND revision=?''',
+                      (service.owner, view['manager_id'], view['manager_version'])).fetchone():
+            view['profile_assisted'] = True
         return dict(view, template=draft['template'], kb_versions=versions)
 
 
-def _brief(view):
+def _brief(view, text=''):
     profile, dialogue = view['profile'], view['blocks']['dialogue']
-    return dict(identity=profile['identity'], role=dialogue['role'], manager_role=profile['role'],
-                style=profile.get('style', ''), instructions=profile.get('instructions', ''),
-                goal=dialogue['goal'], script=dialogue['script'], branches=dialogue['branches'],
-                objections=dialogue['objections'], fields=[f['key'] for f in view['blocks']['schema']['fields']])
+    if not view.get('profile_assisted'):
+        return dict(identity=profile['identity'], role=dialogue['role'], manager_role=profile['role'],
+                    style=profile.get('style', ''), instructions=profile.get('instructions', ''),
+                    goal=dialogue['goal'], script=dialogue['script'], branches=dialogue['branches'],
+                    objections=dialogue['objections'], fields=[f['key'] for f in view['blocks']['schema']['fields']])
+    visible = manager_context(profile)
+    return dict(identity=profile['identity'], role=dialogue['role'], manager_role=visible['manager_role'],
+                style=visible['style'], instructions=visible['preferences'],
+                goal=dialogue['goal'], script=dialogue['script'], **select_situations(dialogue, text),
+                fields=[f['key'] for f in view['blocks']['schema']['fields']])
 
 
 _REHEARSAL_LIMIT = re.compile(
@@ -333,10 +344,13 @@ def _answer(backend, brief, text, history, decision, stop, *, offer=None):
         focus = 'недостающее условие из цели беседы'
     command += (' Не повторяй вопрос пользователя. Не возвращай его запрос ему же. '
                 'Задай вопрос только о поле clarification, без слова «цена» и без коммерческих сведений.')
+    settings = ('role', 'style', 'goal')
+    if isinstance(brief.get('branches'), list):
+        settings = (*settings, 'manager_role', 'instructions')
     if offer:
         # Каталог намерений отвечает на вопросы о справочных ценах. Пустой результат
         # такого поиска не отменяет культуру и объём в предложении собеседника.
-        data = {k: brief[k] for k in ('role', 'style', 'goal')}
+        data = {k: brief[k] for k in settings}
         focus = _LOT_TOPICS[offer][0]
         command = ('Ты менеджер по закупкам. Поставщик уже назвал культуру и объём партии. '
                    'Сформулируй один короткий естественный вопрос по-русски только про ' + focus + '. '
@@ -345,7 +359,7 @@ def _answer(backend, brief, text, history, decision, stop, *, offer=None):
                    'из данных. Ответ JSON с полем text. /no_think')
     elif not decision['items']:
         # No object is grounded yet. A full branch script would presuppose one.
-        data = {k: brief[k] for k in ('role', 'style', 'goal')}
+        data = {k: brief[k] for k in settings}
         command = ('Задай собеседнику один короткий вопрос о недостающем объекте. '
                    'Узнай конкретное название, не повторяй исходный вопрос. '
                    'Только русский вопрос о том, что именно он имеет в виду. '
@@ -643,7 +657,7 @@ class LocalStudio:
                 commits.append(commit)
                 return dict(answer, model=self._llm.capabilities()['model'],
                             elapsed_ms=round((time.monotonic() - start) * 1000))
-        brief = _brief(view)
+        brief = _brief(view, text)
         allowed = set(view['profile']['skills']) & set(service.skills)
         tools = available_tools(allowed, view['blocks']['actions']['tools'])
         warnings = ['Проверка без набора номера и внешних операций.']
