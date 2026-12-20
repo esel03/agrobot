@@ -528,8 +528,13 @@ class AudioPipeline:
                 pcm = decode_frame(frame.pcm, SLIN16)
                 self._sending_since = now
                 try:
+                    work = self._dialogue._active if self._dialogue is not None else None
+                    guards = {}
+                    if work is not None and work.first_write is not None:
+                        line = self._dialogue._line_speed
+                        guards['write'] = lambda send, data: line.write(work, send, data)
                     sent = await self._media.sendAudio(response_id, epoch, frame.sequence, pcm,
-                                                       owner=self._owner, allowed=self._allowed)
+                                                       owner=self._owner, allowed=self._allowed, **guards)
                 finally:
                     now = self._clock()
                     if self._send_stalled(now):
@@ -541,6 +546,9 @@ class AudioPipeline:
                 if not self._matches(response_id, epoch):
                     return
                 if not sent:
+                    if work and work.reselect:
+                        self._abort('cancel')
+                        return
                     self._abort('send_rejected', frame.sequence)
                     return
                 if frame.sequence == 0:

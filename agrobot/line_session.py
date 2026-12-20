@@ -275,6 +275,8 @@ async def run_answered(db, actor, scope, *, line, channel, websocket, bridge_id,
                                        timeout_ms=policy.model_timeout_ms, questions=flow.questions,
                                        check_session=flow.check_session,
                                        individual=flow.individual)
+            from .line_speed import bind_speed
+            bind_speed(flow, who, speech, dialogue, dual)
             with handoff:
                 access.live()
                 completion = speech.bind_completion(db, actor, scope)

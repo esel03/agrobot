@@ -126,6 +126,7 @@ class SpeechSession:
         self._caps = stt.capabilities()
         self._hangup, self._clock = hangup, clock_ms
         self._pause_ms = pause_ms
+        self.live_prefix = self.speed = None
         self._timers = SilenceTimers(threshold_ms)
         self._lock = asyncio.Lock()
         self._vad_idle = asyncio.Event()
@@ -156,7 +157,9 @@ class SpeechSession:
         event = dict(self._address, kind=kind, at_ms=now, **fields)
         if getattr(self._pipe, 'recording', None) is not None:
             self._pipe.recording.speech_event(event)
-        self.trace.append(event.copy())
+        # Partial words stay in the local inference path, never telemetry.
+        self.trace.append({k: v for k, v in event.items() if k != 'text'}
+                          if self.live_prefix and kind == 'partial' else event.copy())
         out.append(event)
 
     def _speech_event(self, out, kind, now, **fields):
@@ -353,7 +356,7 @@ class SpeechSession:
             return not self._tail
         return (self._turn.quiet_ms >= self._pause_ms
                 and not self._pipe.stats().rx.queued_frames
-                and self._stt.ready)
+                and (self.live_prefix is not None or self._stt.ready))
 
     def _revision(self, data, now, out):
         if not self._local(data):
@@ -440,8 +443,13 @@ class SpeechSession:
         if kind == 'final':
             self._finals[turn_id] = (t.capture_epoch, t.playback_epoch, t.invalidated_through, text, rev)
             self._stt.reset_audio()
-        self._speech_event(out, kind, now, revision=rev, text=text)
+        fields = {}
+        if self.live_prefix is not None:
+            fields['chunk'] = getattr(self.live_prefix, 'chunk', self._next_sequence)
+        self._speech_event(out, kind, now, revision=rev, text=text, **fields)
         if kind == 'final':
+            if self.live_prefix is not None:
+                self.live_prefix.reset()
             self._latest_final = out[-1].copy()
             self._final_received_at = t.pending_received_at
             if self._pipe.completion is not None:
@@ -472,7 +480,12 @@ class SpeechSession:
     async def _boundary(self, now, out):
         t = self._turn
         self._accept_finals(now, out)
-        if t.failed or t.pending or t.turn_id in self._finals or not t.speech or not self._boundary_ready():
+        if t.failed or t.pending or t.turn_id in self._finals or not t.speech:
+            return
+        if self.live_prefix is not None:
+            await self.live_prefix.pump(self, now, out)
+            return
+        if not self._boundary_ready():
             return
         if not t.flushed:
             t.flushed = True
@@ -539,7 +552,14 @@ class SpeechSession:
             t.quiet_ms += frame.duration_ms
         if not t.speech or t.failed:
             return
-        await self._infer(self._stt.feed, now, out, frame.pcm)
+        if self.live_prefix is not None:
+            try:
+                self.live_prefix.push(frame, voiced, t.turn_id)
+            except ValueError:
+                self._fail('stt_failure', now, out)
+                return
+        else:
+            await self._infer(self._stt.feed, now, out, frame.pcm)
         if self._ended:
             self._accept_finals(now, out)
         else:

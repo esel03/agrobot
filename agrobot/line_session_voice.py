@@ -120,6 +120,8 @@ async def _receipts(flow, who, pipe, speech, dialogue, permit, clock):
             _need(any(e.get('kind') == 'sent' and e.get('response_id') == pair[0]
                       and e.get('playback_epoch') == pair[1] and e['at_ms'] <= start
                       for e in reversed(dialogue.trace)))
+        if work.first_write is not None:
+            _need(work.token and speech.speed.speed.receipt(work.token, kind))
         if question is not None:
             _need(work.selection and work.selection.question_id == question)
             flow.questions.apply(Event(kind, None, question, *pair),
@@ -208,6 +210,8 @@ async def _receive(access, pipe, speech, dialogue, flow, clock):
                 kind = event['kind']
                 if kind == 'review':
                     raise VoiceReview('unreliable input')
+                if speech.speed is not None:
+                    speech.speed.event(event)
                 if kind == 'speech_started' and response is not None:
                     # VAD already invalidated the exact target in AudioPipeline.
                     # Stop any pending wait for its player receipt as well.

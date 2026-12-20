@@ -247,7 +247,7 @@ class MediaSession:
         self._sent_key, self._active = self._active, None
         return True
 
-    async def sendAudio(self, response_id, epoch, sequence, pcm, *, owner=None, allowed=None) -> bool:
+    async def sendAudio(self, response_id, epoch, sequence, pcm, *, owner=None, allowed=None, write=None) -> bool:
         if (owner is not self._owner or type(sequence) is not int or sequence < 0
                 or not self._allowed(response_id, epoch) or (allowed is not None and not allowed())):
             return False
@@ -280,7 +280,10 @@ class MediaSession:
             await self._interrupt(response_id, epoch, flush=self._sequence > 0)
             return False
         try:
-            await self._wire.send_bytes(payload)
+            if write is None:
+                await self._wire.send_bytes(payload)
+            elif not await write(self._wire.send_bytes, payload):
+                return False
             self._sequence += 1
             return True
         except (Exception, asyncio.CancelledError):

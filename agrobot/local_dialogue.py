@@ -120,6 +120,10 @@ class _Response:
     frames: asyncio.Queue | None = None
     workers: dict = field(default_factory=dict)
     interruption: InterruptionTrace | None = None
+    first_write: asyncio.Event | None = None
+    reselect: bool = False
+    token: str | None = None
+    choice: object = None
 
     @property
     def target(self):
@@ -308,6 +312,7 @@ class DialogueSession:
         if individual is not None and individual.questions is not questions:
             raise ValueError('Foreign individual session')
         self._individual = individual
+        self._line_speed = None
         self._checks = check_session
         self._questions = questions
         pipeline.claim_dialogue(session_id, self)
@@ -359,6 +364,8 @@ class DialogueSession:
         if self._closed:
             return
         self._closed = True
+        if self._line_speed is not None:
+            self._line_speed.speed.close()
         if self._active:
             self._release(self._active, 'closed')
         if self._sent and self._sent.selection:
@@ -397,6 +404,8 @@ class DialogueSession:
         if not work:
             return
         work.interruption = trace
+        if work.token:
+            self._line_speed.speed.receipt(work.token, 'playback_aborted')
         now = self._clock()
         for name, end in work.workers.items():
             trace.worker(name, end)
@@ -544,6 +553,8 @@ class DialogueSession:
     def _release(self, work, reason):
         if self._active is work:
             self._active = None
+            if work.first_write is not None:
+                work.first_write.set()
             work.reason = reason
             if reason == 'sent':
                 self._sent = work
@@ -897,6 +908,8 @@ class DialogueSession:
         if not accepted:
             return await self._abort(work, 'commit_rejected')
         work.committed = True
+        if self._line_speed is not None and self._line_speed.turn == work.final['turn_id']:
+            work.first_write = asyncio.Event()
         self._sent = None
         if self._interrupted_question is work.checked_question:
             self._interrupted_question = None
@@ -934,7 +947,8 @@ class DialogueSession:
                         return await self._abort(work, 'invalid_end')
                     if not await self._pipe.wait_space(*work.key) or not self._allowed(work):
                         break
-                    if count == 0 and self._individual is not None and not self._individual.frame(permit):
+                    if (count == 0 and work.first_write is None and self._individual is not None
+                            and not self._individual.frame(permit)):
                         # No frame has reached the sender. Discard only this synthesis, without
                         # advancing the VAD epoch. Reuse the same authoritative ASR final.
                         self._pipe.withdraw_read(self, work.target, only_unstarted=True)
@@ -945,6 +959,16 @@ class DialogueSession:
                         return _reject('individual_reselect')
                     if not self._pipe.enqueue(*work.key, count, pcm):
                         return await self._abort(work, 'frame_rejected')
+                    if count == 0 and work.first_write is not None:
+                        await work.first_write.wait()
+                        if work.reselect:
+                            if self._active is work or not await self._pipe.wait_clear():
+                                return _reject('flush_unconfirmed')
+                            self._retry_turn = work.address['turn_id']
+                            self._record(work, 'individual_reselect', source_turn=self._retry_turn)
+                            return _reject('individual_reselect')
+                        if not work.token or work.stop.is_set():
+                            return await self._abort(work, 'revoked')
                     count += 1
                     work.acknowledged.set()
         except asyncio.CancelledError:

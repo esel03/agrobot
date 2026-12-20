@@ -153,8 +153,12 @@ class WhisperPrefixes:
         self._ended = True
 
     def _decode(self):
+        return self.decode_pcm(self._pcm)
+
+    def decode_pcm(self, pcm):
+        """Decode one immutable window without touching per-turn state."""
         import numpy as np
-        samples = np.frombuffer(self._pcm, dtype='<i2').astype(np.float32) / 32768
+        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768
         segments, _ = self._model.transcribe(samples, language='ru', temperature=0.0,
                                               beam_size=3, without_timestamps=True,
                                               condition_on_previous_text=False)

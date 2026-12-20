@@ -1,0 +1,117 @@
+"""Whisper on a live line: one bounded PCM window, one decode job, no RX waits.
+
+Only the owning event loop reads the session or publishes results. A worker sees
+an immutable prefix and the local recognizer. An endpoint is provisional while
+a decode is running: voiced RX invalidates that decode's finality.
+"""
+import asyncio
+from datetime import datetime, UTC
+
+from .audio_frames import FRAME_BYTES, SLIN16, decode_frame
+
+
+class LivePrefix:
+    def __init__(self, recognizer, *, mark=None, timeout_ms=10000):
+        self.backend = recognizer
+        self.mark = mark
+        self.timeout = timeout_ms / 1000
+        self.job = self.enabled = None
+        self.reset()
+
+    def reset(self):
+        self.pcm = bytearray()
+        self.latest = self.voiced = self.decoded = 0
+        self.revision = 0
+        self.boundary = None
+        self.last_text = ''
+
+    def trace(self, event, **info):
+        if self.mark is not None:
+            self.mark(event, **info)
+
+    def push(self, frame, voiced, turn):
+        decode_frame(frame.pcm, SLIN16)
+        if len(self.pcm) >= self.backend._limit * FRAME_BYTES:
+            raise ValueError('utterance too long')
+        self.pcm.extend(frame.pcm)
+        self.latest = frame.sequence + 1
+        if voiced:
+            self.voiced = self.latest
+            if self.boundary is not None:
+                self.trace('resumed', turn=turn)
+                self.boundary = None
+
+    def _start(self, speech, final):
+        pcm = bytes(self.pcm)
+        chunk, voice, turn = self.latest, self.voiced, speech._turn.turn_id
+        self.decoded = len(pcm) // FRAME_BYTES
+
+        async def run():
+            try:
+                def decode():
+                    if final:
+                        self.trace('asr_start', turn=turn)
+                    return self.backend.decode_pcm(pcm)
+                value = await speech._pool.run_stt(decode, workers=speech._pipe.workers)
+                return value, None
+            except Exception as error:
+                return '', type(error).__name__
+
+        self.job = (turn, chunk, voice, final, asyncio.create_task(run()),
+                    asyncio.get_running_loop().time() + self.timeout)
+
+    async def pump(self, speech, now, out):
+        t = speech._turn
+        if not t or t.failed or not t.speech or t.turn_id in speech._finals:
+            return
+        ready = speech._boundary_ready()
+        if ready and self.boundary is None:
+            self.boundary = self.voiced
+            self.trace('detector', turn=t.turn_id)
+        while True:
+            if self.job is not None:
+                turn, chunk, voice, final, job, deadline = self.job
+                if not job.done():
+                    if asyncio.get_running_loop().time() >= deadline:
+                        speech._fail('stt_timeout', now, out)
+                        return
+                    if not speech._ended:
+                        return
+                    # There is no longer any RX to delay. Bound the last drain.
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await asyncio.shield(job)
+                    except TimeoutError:
+                        speech._fail('stt_timeout', now, out)
+                        return
+                text, error = job.result()
+                if turn == t.turn_id and final and self.voiced == voice and not ready:
+                    # RX that arrived during the final decode needs its VAD first.
+                    return
+                self.job = None
+                if turn == t.turn_id and (not final or voice == self.voiced):
+                    if final and (not text or error):
+                        speech._fail('stt_failure' if error else 'missing_final', now, out)
+                        return
+                    if text and (final or not speech._ended):
+                        self.last_text = text
+                        self.revision = max(self.revision, t.revision, t.invalidated_through) + 1
+                        data = dict(kind='final' if final else 'partial', revision=self.revision,
+                                    text=text, turn_id=turn, _received_at=datetime.now(UTC).isoformat())
+                        self.chunk = chunk
+                        speech._revision(data, now, out)
+                        if final:
+                            speech._accept_finals(now, out)
+                            return
+                if t.failed:
+                    return
+            if ready:
+                self._start(speech, True)
+                if speech._ended:
+                    continue
+            elif (not speech._ended and not speech._pipe.stats().rx.queued_frames
+                  and (self.enabled is None or self.enabled())
+                  and len(self.pcm) // FRAME_BYTES >= self.decoded + self.backend._step
+                  and not t.quiet_ms and len(speech._pool._stt_jobs) < speech._pool._stt_executor._max_workers):
+                self._start(speech, False)
+            return
