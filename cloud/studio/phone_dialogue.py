@@ -288,6 +288,7 @@ class PhoneDialogue:
     def _reset_playback(self):
         self._flush_id += 1
         self._guard_token = None
+        self._speed_choice = None
         if self._playback:
             self._playback.valid = False
 
@@ -352,6 +353,7 @@ class PhoneDialogue:
     def interrupted(self):
         """Mark the outgoing turn as cut. Defer mutation until the worker is quiescent."""
         self._cut.set()
+        self._speed_choice = None
         if self.individual is not None:
             self.individual.interrupt()
             self._outgoing = self._playback = None
@@ -991,6 +993,9 @@ class PhoneDialogue:
             self.individual.final(text)
         if self.individual.stopped:
             return self.goodbye(), True
+        return self._render_answer(text)
+
+    def _render_answer(self,text):
         if self._individual_free:
             from agrobot.dual_free import prepare, generate
             self._generation_stop = stop = Event()
@@ -1021,12 +1026,13 @@ class PhoneDialogue:
             return wav, False
         return self._render_individual(text)
 
-    def bind_audio(self, pcm, *, generation=None):
+    def bind_audio(self, pcm, *, generation=None, response_id=None):
         """Track the exact voiced PCM over both PBX legs, never elapsed time."""
         from agrobot.dual_playback import PlaybackProof
         if self.individual is not None and self._outgoing:
             question, self._outgoing = self._outgoing, None
-            self._playback = PlaybackProof(self.individual, question, pcm, generation=generation)
+            self._playback = PlaybackProof(self.individual,question,pcm,generation=generation,
+                                           response_id=response_id)
 
     def respond(self, wav: bytes, *, stream_turn=None, stream_rev=0) -> tuple[bytes, bool]:
         with self._turn:
@@ -1185,3 +1191,4 @@ class PhoneDialogue:
             self._asked.clear()
             self._caller_name = self._last_input = self._said = self._price_text = self._quoted = ''
             self._last_pair = self._generation_stop = None
+            self._speed_choice = self._spare = None

@@ -206,6 +206,17 @@ class Speed:
             self.note('authorized',**tags)
             return token
 
+    def retry_regular(self,turn):
+        """One retry of the committed turn. No new final, projection, or provider call."""
+        with self.lock:
+            if (not self.enabled or self._turn!=turn or self._final is None
+                    or self._permit is not None or self._tries!=1):
+                return False
+            self.selected=self.before_map=None
+            self._drop('regular_retry')
+            self.note('retry')
+            return True
+
     def frame(self,token,send,*,current=lambda:True,deferred=False):
         # The same lock linearizes cancellation, the last local check and a bounded frame write.
         with self.lock:

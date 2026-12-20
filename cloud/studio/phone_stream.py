@@ -198,7 +198,17 @@ class Duplex:
             raise
 
     def _select_again(self):
-        wav,done=self.session._render_individual(self.session._last_input)
+        d=self.session.individual
+        with d.lock:
+            if (not d.turns or str(d.turns[-1]['turn_id'])!=str(self._batch)
+                    or d.stopped or d.closed):
+                return b'',False
+            text=d.turns[-1]['text']
+            if d.free:
+                d.interrupt()
+        self.session._current()
+        self.session._outgoing=self.session._playback=self.session._speed_choice=None
+        wav,done=self.session._render_answer(text)
         return (samples(self.convert(wav)) if wav else b''),done
 
     def _ready(self):
@@ -354,13 +364,21 @@ class Duplex:
                             else:
                                 self.speed.invalidate('selection_expired')
                             continue
-                        if d is not None:
-                            self.session.bind_audio(bytes(self.output),generation=self.sent_epoch)
-                        proof=self.session._playback
-                        response_id=proof.response if proof else uuid4().hex
+                        response_id=uuid4().hex
+                        choice=self.session._speed_choice
                         self.guard=self.speed.authorize(self._batch,response_id,self.sent_epoch,
-                            current=self._ready,choice=self.session._speed_choice)
+                            current=self._ready,choice=choice)
                         self.session._guard_token=self.guard
+                        self.session._speed_choice=None
+                        if (not self.guard and d is not None and choice and self._ready()
+                                and self.speed.retry_regular(self._batch)):
+                            self.output=memoryview(b'')
+                            self.job=executor.submit(self._select_again)
+                            continue
+                        if self.guard and d is not None:
+                            self.session.bind_audio(bytes(self.output),generation=self.sent_epoch,
+                                                    response_id=response_id)
+                        proof=self.session._playback
                         if proof is not None:
                             proof.gate=(self.speed,self.guard)
                         if not self.guard or proof is not None and not proof.valid:

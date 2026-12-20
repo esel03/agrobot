@@ -9,10 +9,10 @@ class PlaybackProof:
     write nor a timeout can produce a delivery receipt by itself.
     """
 
-    def __init__(self, dialogue, question_id, pcm, *, generation=None):
+    def __init__(self, dialogue, question_id, pcm, *, generation=None, response_id=None):
         self.dialogue = dialogue
         self.question = question_id
-        self.response = uuid4().hex
+        self.response = response_id or uuid4().hex
         self.index = self.acks = 0
         self.generation = dialogue._generation+1 if generation is None else generation
         self.valid = dialogue.sent(question_id, self.response, generation=self.generation)
