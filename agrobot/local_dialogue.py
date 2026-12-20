@@ -367,7 +367,7 @@ class DialogueSession:
         completion = self._pipe.completion
         if self._individual is not None:
             try:
-                self._individual.capture()
+                self._individual.capture(completion.speech.final_sources() if completion else ())
             except Exception:
                 # A failed extra proof must never suppress local capture or socket teardown.
                 self.trace.append(dict(kind='individual_capture_failed', at_ms=self._clock()))

@@ -362,6 +362,40 @@ def capture(db, dual, scope, snapshot):
                    (*binding, str(scope['contact']), encode(scope), encode(snapshot), checksum))
 
 
+def _source_gap(snapshot, packet):
+    """Compare the consumer, the recognizer at freeze and its independently drained tail."""
+    binding = snapshot.get('asr_binding')
+    if binding is None:
+        # Legacy captures predate the second source index.
+        return None
+    turns = snapshot['turns']
+    if binding.get('session') != packet['session_id']:
+        return 'asr_session_mismatch'
+    epochs = binding['epochs']
+    if len(epochs) != len(turns) or len(turns) != len(binding['finals']):
+        return 'asr_sequence_gap'
+    for number, (turn, epoch, observed) in enumerate(zip(turns, epochs, binding['finals']), 1):
+        if (turn['number'] != number or type(epoch) is not int or epoch < 0
+                or type(observed['epoch']) is not int or type(observed['revision']) is not int
+                or observed['intact'] is not True or observed['turn_id'] != turn['turn_id']
+                or observed['revision'] != turn['revision'] or observed['epoch'] != epoch
+                or observed['text_digest'] != digest(turn['text'])):
+            return 'asr_source_mismatch'
+    if packet['asr'] == 'no_speech' and not turns:
+        return None
+    final = packet.get('final')
+    closed = packet.get('input_closed') or {}
+    if packet['asr'] != 'received' or not final or not turns:
+        return 'asr_final_missing'
+    last = turns[-1]
+    if (closed.get('state') != 'speech' or final.get('session_id') != binding['session']
+            or any(not _same(closed.get(k), final.get(k)) for k in ('session_id','turn_id','playback_epoch'))
+            or not _same(final.get('playback_epoch'), epochs[-1])
+            or any(not _same(final.get(k), last[k]) for k in ('turn_id', 'revision', 'text'))):
+        return 'asr_tail_mismatch'
+    return None
+
+
 def _snapshot(db, row):
     binding = row['owner_id'], row['campaign_id'], row['attempt_id'], str(row['contact_id'])
     stored = db.execute('''SELECT scope,snapshot,digest FROM dual_snapshots
@@ -373,6 +407,13 @@ def _snapshot(db, row):
     if (digest([scope, snap]) != expected or (scope['campaign'], scope['attempt'], str(scope['contact'])) != binding[1:]
             or scope['card'] != row['snapshot']['card'].get('card_version', 0)):
         raise ValueError('snapshot_changed')
+    gap = _source_gap(snap, row['packet'])
+    if gap:
+        # No guessing which field a revision changed. Keep the two original
+        # records immutable and expose the exact evidence address to the owner.
+        final = row['packet'].get('final') or {}
+        snap['source_gap'] = dict(reason=gap, turn_id=final.get('turn_id'), revision=final.get('revision'),
+                                  packet_id=row['packet']['event_id'])
     return scope, snap, expected
 
 
@@ -398,8 +439,12 @@ def prepare(db, actor, packet, dual):
     view = _projection_inputs(db, row)['view']
     if scope['profile'] != view['manager_version'] or snapshot['schema'] != view['blocks']['schema']:
         return dict(missing=True, operation=dual, packet=packet['event_id'])
-    snapshot['partial'] = packet['asr'] != 'received' or bool(snapshot.get('partial'))
-    review = _review(dual, scope, snapshot, packet['event_id'], checksum)
+    if snapshot.get('source_gap'):
+        # Never pass a known stale source to the reviewer as an approved transcript.
+        review = dict(state='source_gap', partial=True, required=True, decisions=[])
+    else:
+        snapshot['partial'] = packet['asr'] != 'received' or bool(snapshot.get('partial'))
+        review = _review(dual, scope, snapshot, packet['event_id'], checksum)
     return dict(packet=packet['event_id'], checksum=checksum, review=review, operation=dual)
 
 
@@ -420,6 +465,18 @@ def apply(db, row, inputs, projection, prepared):
     if review['state'] == 'checked' and not prepared['operation'].current(
             'call_review', scope['campaign'], review['revision'], db=db):
         review.update(state='revoked', decisions=[], partial=True)
+    if snap.get('source_gap'):
+        # Also discard this attempt's preliminary legacy projection. It can
+        # refer to the same superseded speech. Preserve the current live card,
+        # independent operator edits, the raw packet, and the proposed changes.
+        from .post_call import _merge
+        unchanged = _merge(**dict(inputs, packet=dict(inputs['packet'], facts_state=None, question_state=None)))
+        projection.clear()
+        projection.update(unchanged)
+        snap['review'].append(snap['source_gap'])
+        for change in snap['changes']:
+            if change['status'] != 'superseded':
+                change['status'] = 'unresolved_source'
     live = _fields(snap['schema'], inputs['stored'])
     return _summarize(snap, review, current=live, projection=projection, attempt=row['attempt_id'])
 

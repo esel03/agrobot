@@ -186,6 +186,11 @@ class SpeechSession:
         self._timers.api_wait(tool_call_id, waiting)
         self._emit([], 'api_wait' if waiting else 'api_finished', self._clock(), tool_call_id=tool_call_id)
 
+    def final_sources(self):
+        """Ordered finals accepted from this recognizer before input drains."""
+        return tuple((turn_id, revision, epoch, text, self.intact(turn_id))
+                     for turn_id, (_, epoch, _, text, revision) in self._finals.items())
+
     def intact(self, turn_id):
         return turn_id in self._finals and turn_id not in self._failed_turns
 

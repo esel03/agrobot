@@ -28,6 +28,7 @@ class LineQuestions:
         self.questions = QuestionSession(owner_id=who.owner_id, campaign_id=who.campaign_id,
                                          contact_id=who.contact_id, **self.address)
         self._closed = False
+        self._epochs = []
         self.event = self.row = None
 
     def _project(self):
@@ -67,6 +68,7 @@ class LineQuestions:
             return False
         self.dialogue.final(event['text'], turn_id=event['turn_id'], revision=event['revision'])
         self.event = deepcopy(event)
+        self._epochs.append(event.get('playback_epoch'))
         self._project()
         if self.dialogue.stopped == 'do_not_call' and self.db is not None:
             from .refusals import RefusalStore
@@ -114,13 +116,19 @@ class LineQuestions:
                     references=[], resolved=[], prompt=prompt, schema=self.dialogue.schema,
                     can_speak=view.get('can_speak') is True and bool(self.row))
 
-    def capture(self):
+    def capture(self, finals):
         if not self._closed:
             self._closed = True
             snap = self.dialogue.close()
             if self.db is not None and self.dialogue.dual is not None:
+                from .dual import digest
                 from .dual_final import capture
                 from . import completion
+                # Seal the recognizer's sequence separately from the consumer's.
+                # A final may have been accepted but never reached on_final.
+                snap['asr_binding'] = dict(session=self.who.session_id, epochs=self._epochs.copy(),
+                    finals=[dict(turn_id=turn, revision=revision, epoch=epoch, text_digest=digest(text),
+                                 intact=intact) for turn, revision, epoch, text, intact in finals])
                 from .storage import begin_write
                 who = self.who
                 # stop() freezes the state before close_input. A line_ended ARI
