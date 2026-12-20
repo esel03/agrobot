@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 from uuid import uuid4
 
@@ -76,7 +77,15 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
     blocks = snapshot['blocks']
     dialogue, schema, funnel = (blocks[k] for k in ('dialogue', 'schema', 'funnel'))
     fields = dialog_plan._fields(snapshot)
-    card = validate_card(schema, _fields(schema, stored))['card']
+    typed = validate_card(schema, _fields(schema, stored))['card']
+    # Не дублируем реквизиты контакта и служебные поля в сохранённой карте.
+    card = {}
+    for key, value in typed.items():
+        if key in fields:
+            card[key] = value
+        elif isinstance(value, list) and any(k.startswith(key + '.') for k in fields):
+            card[key] = [{name: v for name, v in row.items()
+                          if name == 'item_id' or f'{key}.{name}' in fields} for row in value]
     stage = stored.get('stage') or funnel['stages'][0]
     if stage not in funnel['stages'] or not dialog_plan._version(revision):
         raise ValueError('plan_version')
@@ -133,8 +142,10 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
     version = stored.get('card_version', 0)
     if type(version) is not int or version < 0:
         raise ValueError('card_version')
-    profile = snapshot['profile']
-    preferences = {key: profile.get(key, '') for key in ('role', 'style', 'instructions')}
+    from .dual_profile import manager_context
+    approved = manager_context(snapshot['profile'])
+    preferences = dict(role=approved['manager_role'], style=approved['style'], instructions=approved['preferences'])
+    profile = dict(preferences, language=snapshot['profile'].get('language', 'ru'))
     return dict(revision=revision, schema=deepcopy(schema), profile=deepcopy(profile), preferences=preferences,
                 card_version=version, config_version=snapshot['config_version'], manager_version=snapshot['manager_version'],
                 stage=stage, card=card, facts=facts, may_restate=list(may_restate), goal=dialogue['goal'], purpose=basis,
@@ -193,7 +204,7 @@ def _payload(mapping, permitted, salt):
 
 
 _INSTRUCTION = (
-    'Верни объект {"questions":[{"field":строка,"item_alias":строка,"reason":строка,'
+    'Внутри поля result, и только внутри него, сформируй объект {"questions":[{"field":строка,"item_alias":строка,"reason":строка,'
     '"text":строка,"priority":целое 0..100}],"branches":массив}. '
     'Для каждого поля status=ask ровно один вопрос по-русски, с одним знаком вопроса в конце. '
     'Скопируй field, item_alias, reason и весь массив branches без изменений. '
@@ -252,10 +263,10 @@ def _apply(mapping, reply, proposals):
     _sort(updated['questions'])
     return updated
 
-def settings(dual, owner, campaign):
+def settings(dual, owner, campaign, *, path):
     if dual is None:
         return None
-    if dual.owner != owner:
+    if dual.owner != owner or not path or dual.path != Path(path).resolve():
         raise PermissionError('Владелец очереди не совпадает с владельцем политики')
     options = {name: dual.options(name, campaign) for name in ('call_plan', 'turn_review', 'call_review')}
     if not any(o['enabled'] for o in options.values()):
@@ -316,11 +327,22 @@ def _plan(mapping, snapshot, dual, options, *, contact, event):
     return dict(mapping, source=source, reason=reason)
 
 
-def session_map(plan):
+def _binding(mapping, snapshot, contact, reservation, version):
+    # Не подпись и не замена проверки прав. Контроль привязки при чтении
+    # одинаковых по версии карт разных контактов или поколений резерва.
+    body = {k: v for k, v in mapping.items() if k != 'binding'}
+    return _digest([snapshot, str(contact), reservation, version, body])
+
+
+def session_map(plan, *, who=None):
     """Главная линия получает замороженную карту через штатный open_flow."""
     if not plan or 'individual' not in plan:
         return None
-    return deepcopy(plan['individual'])
+    mapping = plan['individual']
+    if (who is not None and (not isinstance(mapping, dict) or mapping.get('binding') != _binding(
+            mapping, who.snapshot_id, who.contact_id, who.reservation_id, who.plan_version))):
+        raise ValueError('Карта не соответствует линии')
+    return deepcopy(mapping)
 
 
 def prepare(job, snapshot, revision, dual, options, now):
@@ -333,6 +355,8 @@ def prepare(job, snapshot, revision, dual, options, now):
     except (KeyError, TypeError, OverflowError, ValueError) as error:
         reason = str(error) if isinstance(error, ValueError) and str(error).endswith(':individual_required') else 'invalid_card'
         return dict(status='held', reason=reason, source='none', plan=None)
+    mapping['binding'] = _binding(mapping, snapshot['snapshot_id'], job['contact_id'],
+                                  job['reservation_id'], job['plan_version'])
     plan = dict(individual=mapping, questions=mapping['questions'],
                 facts=[dict(path=path, type=field['type'], required=bool(field.get('required_for_completion')),
                             branches=[]) for path, field in dialog_plan._fields(snapshot).items()])
@@ -358,14 +382,25 @@ def current(db, job, scope, snapshot, now, *, mapping=None, dual=None):
         if expired_for_return(db, job, params, utc(now)):
             return 'plan_expired'
         if mapping is not None:
+            if (type(mapping) is not dict or mapping.get('binding') != _binding(
+                    mapping, snapshot['snapshot_id'], job['contact_id'], job['reservation_id'], job['plan_version'])):
+                return 'plan_version'
             if (mapping['card_version'] != stored.get('card_version', 0)
                     or mapping['manager_version'] != snapshot['manager_version']
                     or mapping['config_version'] != snapshot['config_version']):
                 return 'plan_version'
-            if (mapping['source'] == 'deepseek'
-                    and (not dual or dual.owner != scope['owner_id']
-                         or not dual.current('call_plan', scope['campaign_id'], mapping['policy_revision'], db=db))):
+            if (not dual or dual.owner != scope['owner_id']
+                    or str(dual.path) != db.execute('PRAGMA database_list').fetchone()[2]):
                 return 'plan_revoked'
+            if mapping['source'] == 'deepseek':
+                if not dual.current('call_plan', scope['campaign_id'], mapping['policy_revision'], db=db):
+                    return 'plan_revoked'
+            else:
+                opts = [dual.options(name, scope['campaign_id'], db=db)
+                        for name in ('call_plan', 'turn_review', 'call_review')]
+                if (not any(o['enabled'] and not o['shadow'] for o in opts)
+                        or opts[0]['enabled'] and opts[0]['required'] and not opts[0]['shadow']):
+                    return 'plan_revoked'
             if any(k['skip'] and k['expires_at'] and k['expires_at'] <= utc(now) for k in mapping['known']):
                 return 'plan_expired'
     except (KeyError, ValueError, TypeError):
@@ -394,8 +429,8 @@ def training_example(name):
 
 def training_map(service, cid, config_version, example, *, dual=None, session_id=None):
     """Только доверенный локальный учебный пример. Никогда не загружаем контакт из очереди."""
-    from .api_studio import _publish_state
-    options = settings(dual, service.owner, cid)
+    from .studio_publication import _publish_state
+    options = settings(dual, service.owner, cid, path=service.path)
     explicit = example is not None and example != 'empty'
     if not options and not explicit:
         return None

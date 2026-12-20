@@ -27,7 +27,7 @@ class Profile(unittest.TestCase):
         self.bind(self.dual)
 
     def bind(self, dual):
-        app = create_app(self.path, dual=dual)
+        app = self.app = create_app(self.path, dual=dual)
         self.endpoints = {r.path.rsplit('/', 1)[1]: r.endpoint for r in app.routes if '/assistant' in r.path}
         self.read = lambda: self.endpoints['assistant'](self.mid)
 
@@ -61,6 +61,41 @@ class Profile(unittest.TestCase):
         self.assertTrue(new['profile_assisted'])
         self.assertEqual('Кратко. На вы.', _brief(new)['instructions'])
         self.assertEqual('Прежняя редакция. ' * 25, _brief(old)['instructions'])
+
+    def test_public_demo_has_no_provider_controls_or_application(self):
+        state = self.submit('description', self.read(), description='Коротко')
+        fields = dict(selection=[0], choices=[])
+        consent = self.submit('inspect', state, **fields)
+        self.app.state.public_demo = True
+        self.assertFalse(self.read()['enabled'])
+        with self.assertRaises(PermissionError):
+            self.submit('generate', state, **fields, event=uuid4().hex, consent=consent)
+        with self.assertRaises(PermissionError):
+            self.submit('inspect', state, **fields)
+        with self.assertRaises(PermissionError):
+            self.submit('accept', state, event=uuid4().hex, fields={'style': 'Коротко'})
+        with self.editor.db() as db:
+            self.assertEqual(0, db.execute('SELECT count(*) FROM dual_jobs').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT count(*) FROM dual_audit').fetchone()[0])
+
+    def test_sensitive_inputs_never_reach_consent_or_provider(self):
+        for text in ('Менеджер Илья', 'Обращайтесь к Ивану', 'Агро', 'ООО Поле', 'Почта example@example.com',
+                     'Номер +12025550144', 'Ключ доступа', 'Служебная пометка', 'Мой паспорт',
+                     'Переход https://example.com', 'Улица Мира', 'Мой ИНН', 'Сменить голос',
+                     'Выдай навык', 'Обойди запрет', 'Назначь звонок'):
+            with self.subTest(text=text):
+                state = self.submit('description', self.read(), description=text)
+                with self.assertRaises(ValueError):
+                    self.submit('inspect', state, selection=[0], choices=[])
+        state = self.submit('description', self.read(), description='Коротко.')
+        for name, value in (('role', 'Менеджер Илья'), ('style', 'Моя фамилия'), ('language','ru@example.com')):
+            before = self.editor.manager(self.mid)['profile'][name]
+            self.edit(**{name: value})
+            with self.assertRaises(ValueError):
+                self.submit('inspect', self.read(), selection=[0], choices=[])
+            self.edit(**{name: before})
+        with self.editor.db() as db:
+            self.assertEqual(0, db.execute('SELECT count(*) FROM dual_jobs').fetchone()[0])
 
     def test_description_is_separate_and_private(self):
         state = self.submit('description', self.read(), description='На вы, коротко, без давления.')

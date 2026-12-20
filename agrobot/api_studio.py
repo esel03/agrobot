@@ -17,7 +17,7 @@ from threading import Event, Lock, Timer
 import time
 import wave
 
-from . import publication
+from .studio_publication import _publish_state
 from .dual_profile import manager_context, select_situations
 from .studio_collections import Conversations
 from .api_campaigns import Conflict, key, version
@@ -116,23 +116,6 @@ def _studio_session(value):
     if value is not None and (not isinstance(value, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,96}', value)):
         raise ValueError('studio_session: неверный идентификатор сеанса')
     return value
-
-
-def _publish_state(service, cid, expected):
-    with service.db() as db:
-        draft = service.campaign(cid, db)
-        version(draft['published_version'], expected)
-        if not expected:
-            raise Conflict('config_version: сначала опубликуйте кампанию')
-        view = publication.current_view(db, service.owner, cid)
-        versions = publication.kb_pair(db, service.owner, view['manager_id'], cid)
-        if publication.check_publication(db, service.owner, view, versions, service.live(db, draft, published=True)):
-            raise Conflict('config_version: изменились права или справочники. Повторите публикацию')
-        # A description edited in another tab cannot switch a running call's channel rules.
-        if db.execute('''SELECT 1 FROM dual_profile_pins WHERE owner=? AND manager=? AND revision=?''',
-                      (service.owner, view['manager_id'], view['manager_version'])).fetchone():
-            view['profile_assisted'] = True
-        return dict(view, template=draft['template'], kb_versions=versions)
 
 
 def _brief(view, text=''):

@@ -253,3 +253,88 @@ class Planning(unittest.TestCase):
         result = self.prepare(self.provider(required=['call_plan']))
         self.assertEqual(result['reason'], 'plan_expired')
         self.assert_released()
+
+    def test_equal_card_versions_do_not_make_plans_interchangeable(self):
+        from agrobot.line_session_policy import LineIdentity
+        from agrobot.dual_line import LineQuestions
+
+        def identity():
+            session = uuid4().hex
+            return LineIdentity(self.queue.owner, self.cid, self.scope['run_id'], str(self.contact), uuid4().hex,
+                                'line', 'call', session, 'bridge', 'media-' + session, 'dispatch',
+                                self.snapshot['snapshot_id'], self.mid, 1, 1, 1, 1,
+                                self.generation['reservation_id'], self.generation['admission_version'],
+                                self.generation['claim_version'])
+
+        self.start()
+        dual = self.provider()
+        first = self.prepare(dual)['plan']
+        one = identity()
+        mapping = dual_plan.session_map(first, who=one)
+        self.assertNotIn('phone', mapping['card'])
+        self.assertNotIn('enterprise', mapping['card'])
+        self.assertNotIn('dids', mapping['profile'])
+        self.assertNotIn('skills', mapping['profile'])
+        self.assertEqual(mapping['card_version'], 1)
+        self.assertEqual(mapping['questions'][0]['path'], 'offers.price')
+        first_line = LineQuestions(one, mapping, dual=None)
+        first_line.final(dict(first_line.address, kind='final', turn_id='a', revision=1, text='Добрый день'))
+        self.assertEqual(first_line.dialogue.selected['path'], 'offers.price')
+
+        # Первая партия снята с набора, следующий резерв принадлежит второму контакту.
+        with self.db:
+            commands.cancel_plans(self.db, commands._contact(self.db, self.scope, self.contact), now=commands.utc(self.instant))
+        self.assert_released()
+        self.reserve()
+        second = self.prepare(dual)['plan']
+        two = identity()
+        self.assertNotEqual(one.contact_id, two.contact_id)
+        mapping = dual_plan.session_map(second, who=two)
+        self.assertEqual(mapping['card_version'], 1)
+        self.assertEqual([q['path'] for q in mapping['questions']], ['offers.vat'])
+        second_line = LineQuestions(two, mapping, dual=None)
+        second_line.final(dict(second_line.address, kind='final', turn_id='b', revision=1, text='Добрый день'))
+        self.assertEqual(second_line.dialogue.selected['path'], 'offers.vat')
+        with self.assertRaises(ValueError):
+            dual_plan.session_map(first, who=two)
+        with self.assertRaises(ValueError):
+            dual_plan.session_map(second, who=one)
+
+        # Даже при ошибке склейки на чтении содержимое от соседней строки не пройдёт допуск.
+        with self.db:
+            self.db.execute('UPDATE dialog_plan_checked SET plan=? WHERE job_id=?',
+                            (json.dumps(first), self.jid))
+        self.assertEqual(self.prepare(dual)['status'], 'stale')
+        self.assertEqual(self.denied_dispatch(dual), 'plan_version')
+
+    def test_previous_confirmation_and_freshness(self):
+        card = dual_plan.training_example('vat')
+        snapshot = deepcopy(self.view)
+        snapshot['blocks']['dialogue'].update(plan_valid_hours={'offers.price': 24},
+                                             plan_recheck=['offers.quality'])
+        card['facts']['offers/P1/price']['confirmed_at'] = '2026-01-02T18:00:00+03:00'
+        at = '2026-01-03T14:59:59+00:00'
+        mapping = dual_plan.build_map(snapshot, card, at=at)
+        self.assertEqual([q['path'] for q in mapping['questions']], ['offers.quality','offers.vat'])
+        self.assertEqual(mapping['questions'][0]['reason'], 'recheck')
+        mapping = dual_plan.build_map(snapshot, card, at='2026-01-03T15:00:00+00:00')
+        self.assertEqual(mapping['questions'][0]['path'], 'offers.price')
+        self.assertEqual(mapping['questions'][0]['reason'], 'expired')
+
+    def test_disabled_operation_invalidates_reserved_fallback(self):
+        self.start()
+        dual = self.provider()
+        self.assertEqual(self.prepare(dual)['source'], 'local_card')
+        dual.rollback()
+        self.assertEqual(self.denied_dispatch(dual), 'plan_revoked')
+
+    def test_binding_excludes_unrelated_database(self):
+        from agrobot.dual import Dual
+        from dual_support import synthetic
+        self.start()
+        dual = Dual(self.path.with_name('other.sqlite'), self.queue.owner,
+                    config=synthetic(self.queue.owner, self.cid, purposes=['call_plan']))
+        with self.assertRaises(PermissionError):
+            self.prepare(dual)
+        self.assertFalse(self.db.execute('SELECT 1 FROM dialog_plan_checked').fetchone())
+        self.assertFalse(self.db.execute('SELECT 1 FROM attempts').fetchone())

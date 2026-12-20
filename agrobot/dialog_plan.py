@@ -200,7 +200,8 @@ def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, adm
     options = None
     if dual is not None:
         from . import dual_plan
-        options = dual_plan.settings(dual, scope['owner_id'], scope['campaign_id'])
+        path = db.execute('PRAGMA database_list').fetchone()[2]
+        options = dual_plan.settings(dual, scope['owner_id'], scope['campaign_id'], path=path)
     active = options and options['active']
     with db:
         begin_write(db)
@@ -216,7 +217,9 @@ def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, adm
                     and previous['reservation_id'] == reservation_id and previous['claim_version'] == claim_version):
                 cached = json.loads(previous['plan'])
                 if previous['purpose'] == 'call_plan':
-                    if not active or dual_plan.current(db, job, scope, snapshot, now(), mapping=dual_plan.session_map(cached), dual=dual):
+                    chosen = dual_plan.session_map(cached)
+                    if (not active or not chosen or dual_plan.current(
+                            db, job, scope, snapshot, now(), mapping=chosen, dual=dual)):
                         return stale
                 elif active:
                     return stale

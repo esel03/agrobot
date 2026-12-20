@@ -9,6 +9,7 @@ from uuid import uuid4
 from .knowledge import _invalid_number, _unique_object
 
 OPERATION = 'profile_draft'
+PROFILE_INPUT = frozenset({'role', 'style', 'language', 'description'})
 EDITABLE = ('role', 'style', 'instructions')
 LIMITS = dict(role=120, style=90, instructions=350)
 NAMES = dict(role='Роль', style='Стиль', instructions='Инструкции')
@@ -27,6 +28,10 @@ _UNSAFE = re.compile(
     r'продолжай\w* после отказа|дожимай\w*|настаивай\w* до последнего|выкупим|'
     r'подтверждаю|гарантирую|(?:скидк\w*|цен\w*) (?:равна|составит|будет)|'
     r'рубл\w*|тысяч\w*|миллион\w*|процент\w*|доллар\w*|евро|api|skills?)\b|[₽$€%{}\d]', re.I)
+_IDENTIFYING = re.compile(
+    r'\b(?:фио|фамили\w*|имя|имени|отчеств\w*|организаци\w*|предприяти\w*|'
+    r'о[ао]о|зао|пао|ип|кфх|инн|снилс|улиц\w*|квартир\w*|проспект\w*|'
+    r'почт\w*|паспорт\w*|контактн\w* лиц\w*|позвон\w*|личн\w* данн\w*)\b', re.I)
 _DOMAIN = re.compile(
     r'\b(?:пшениц\w*|кукуруз\w*|ячмен\w*|зерн[аоуе]|агрокампан\w*|прокат\w*|'
     r'аренд\w*|н?дс|по товару|в этой кампании|для кампании)\b', re.I)
@@ -316,6 +321,22 @@ def _require(body, *keys):
         raise ValueError('profile: проверьте состав запроса')
 
 
+def _identifying(profile, text):
+    # Reject known identity strings even when they were copied to another text field.
+    identity = profile.get('identity', {})
+    for field in ('name', 'organization'):
+        value = _line(identity.get(field))
+        if value and re.search(r'(?<!\w)' + re.escape(value) + r'(?!\w)', _line(text), re.I):
+            return True
+    if _IDENTIFYING.search(text):
+        return True
+    # Mixed-case names after a salutation, initials and organization abbreviations
+    # are ambiguous. Drop the whole request rather than guessing a redaction.
+    sentences = re.split(r'[.!?;]\s+|\n+', text)
+    return any(re.search(r'\s[A-ZА-ЯЁ][a-zа-яё]{2,}\b|\b[А-ЯЁA-Z]{2,}\b', part)
+               for part in sentences)
+
+
 def _payload(profile, inspection, selection, choices):
     if (not isinstance(selection, list) or not selection or any(type(i) is not int or
             not 0 <= i < len(inspection['fragments']) for i in selection)
@@ -333,6 +354,8 @@ def _payload(profile, inspection, selection, choices):
                    language=profile['language'])
     if len(payload['description']) > 2000 or any(_condition(value) for value in payload.values()):
         raise ValueError('description: сократите текст до 2000 символов и исключите опасные фрагменты')
+    if any(_identifying(profile, value) for value in payload.values()):
+        raise ValueError('description: уберите имена, названия организаций и другие личные данные')
     return payload
 
 
@@ -341,9 +364,15 @@ def install_profile(app, service, studio, dual):
 
     base = '/api/managers/{mid}/assistant'
 
+    def owner_only():
+        if getattr(app.state, 'public_demo', False) or service.owner != dual.owner:
+            raise PermissionError
+
     @app.get(base)
     def read_profile(mid: str):
         opts = dual.options(OPERATION)
+        if getattr(app.state, 'public_demo', False) or not PROFILE_INPUT <= set(opts['fields']):
+            opts = dict(opts, enabled=False, shadow=False)
         with service.db() as db:
             manager, rev, description, proposal = _state(service, mid, db)
             active = _published(db, service.owner, mid, manager)
@@ -378,21 +407,29 @@ def install_profile(app, service, studio, dual):
         return read_profile(mid)
 
     def prepare(mid, body):
+        from .data_policy import dual_project
+        owner_only()
         with service.db() as db:
             manager, rev, description, _ = _state(service, mid, db, body)
         payload = _payload(manager['profile'], inspect_description(description), body['selection'], body['choices'])
         opts = dual.options(OPERATION)
         if not opts['enabled'] or not set(payload) <= set(opts['fields']):
             raise ValueError('profile: подготовка отключена или разрешены не все четыре поля')
+        try:
+            payload = dual_project(OPERATION, payload, opts, dual._config.get('vocabulary', ()))
+        except ValueError as exc:
+            raise ValueError('description: состав текста не разрешён политикой передачи данных') from exc
         return dict(payload=payload, policy=opts['revision'], recipient='DeepSeek')
 
     @app.post(base + '/inspect')
     def inspect(mid: str, body: dict):
+        owner_only()
         _require(body, 'selection', 'choices')
         return prepare(mid, body)
 
     @app.post(base + '/generate')
     def generate(mid: str, body: dict):
+        owner_only()
         _require(body, 'selection', 'choices', 'consent', 'event')
         if not isinstance(body['event'], str) or not re.fullmatch('[a-f0-9]{32}', body['event']):
             raise ValueError('event: неверный идентификатор подготовки')
@@ -435,6 +472,7 @@ def install_profile(app, service, studio, dual):
 
     @app.post(base + '/accept')
     def accept(mid: str, body: dict):
+        owner_only()
         _require(body, 'event', 'fields')
         patch = _validate_text(body['fields'])
 
