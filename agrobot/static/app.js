@@ -1599,8 +1599,10 @@ function templateSummary(template){
     <p class="hint">${rental?'Правила направят заявку без срока на уточнение. Для выдачи требуется подтвердить наличие.':'Для справочных цен нужен опубликованный прайс. Внешний источник автоматически не подключается.'}</p>`;
 }
 function templates(){
-  dialog('Библиотека шаблонов',`<p>Создайте менеджера по отраслевому шаблону. В его профиле добавьте кампанию и настройте её под свою задачу.</p>
-    <div class="template-options">${['agro','rental','blank'].map(k=>`<article>${templateSummary(k)}${button('template-new','Выбрать «'+tpl(k)+'»','plus',k,'small')}</article>`).join('')}</div>
+  dialog('Библиотека шаблонов',`<p>Выберите готовый отраслевой шаблон или создайте менеджера с собственными полями и правилами.</p>
+    <div class="template-options">${['agro','rental'].map(k=>`<article>${templateSummary(k)}${button('template-new','Выбрать «'+tpl(k)+'»','plus',k,'small')}</article>`).join('')}</div>
+    <div class="row"><div><strong>Свой сценарий</strong><p class="hint">Задайте поля, вопросы и правила с нуля. Доступ к справочникам можно включить в профиле менеджера.</p></div>
+      ${button('template-new','Создать с чистого листа','plus','blank','small')}</div>
     <p class="hint">В существующем профиле выберите «Новая кампания», чтобы добавить сценарий другой отрасли. Проверьте права менеджера до публикации.</p>`);
 }
 function createDialog(mid,chosen){
