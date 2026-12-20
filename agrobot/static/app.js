@@ -690,6 +690,10 @@ async function task(fn) {
   busy=true;wipeErrors();document.body.setAttribute('aria-busy','true');
   try{await fn();}catch(err){report(err);}finally{busy=false;document.body.removeAttribute('aria-busy');}
 }
+// Firefox sends Origin: null for same-origin POSTs under the document's
+// no-referrer policy. Send just the origin (never the campaign path or query)
+// to our own API. External navigation keeps the document's privacy policy.
+const studioRequest = Object.freeze({mode:'same-origin',referrerPolicy:'strict-origin',redirect:'error'});
 async function api(path,method='GET',body,blob=false,signal) {
   const headers={Accept:blob?'*/*':'application/json'};
   if(method!=='GET') {
@@ -699,8 +703,8 @@ async function api(path,method='GET',body,blob=false,signal) {
       headers['X-Studio-Session']=studioSession;
   }
   let response;
-  try {response=await fetch('/api'+path,{method,headers,signal,credentials:'same-origin',mode:'same-origin',
-      cache:'no-store',redirect:'error',body:body===undefined?undefined:JSON.stringify(body)});}
+  try {response=await fetch('/api'+path,{method,headers,signal,credentials:'same-origin',...studioRequest,
+      cache:'no-store',body:body===undefined?undefined:JSON.stringify(body)});}
   catch{if(signal?.aborted)throw Error('Превышено время ожидания. Сервер не подтвердил завершение операции.');
     if(body?.command_id&&/^\/managers(?:\/[^/]+\/campaigns)?$/.test(path))
       throw Error('Нет подтверждения от сервера. Повторите создание в этой же форме, чтобы не создавать копию.');
@@ -2088,14 +2092,14 @@ window.addEventListener('pagehide',()=>{
     headers['X-CSRF-Token']=S.tree.csrf;
     headers['X-Studio-Session']=studioSession;
   }
-  if(approved)fetch('/api/campaigns/'+enc(approved.campaign_id)+'/prices/revoke',{method:'POST',keepalive:true,mode:'same-origin',redirect:'error',
+  if(approved)fetch('/api/campaigns/'+enc(approved.campaign_id)+'/prices/revoke',{method:'POST',keepalive:true,...studioRequest,
     headers,
     body:JSON.stringify({price_approval:approved.price_approval})}).catch(()=>{});
   S.history=[];S.rental=null;$('#rental-card')?.replaceChildren();releasePreview();
   $('#conversation')?.replaceChildren();$('#recognized')?.replaceChildren();
   if(!currentTurn)return;
   currentTurn.discard=true;
-  fetch('/api'+campaign('/dialogue/cancel'),{method:'POST',keepalive:true,mode:'same-origin',redirect:'error',
+  fetch('/api'+campaign('/dialogue/cancel'),{method:'POST',keepalive:true,...studioRequest,
     headers,
     body:JSON.stringify({request_id:currentTurn.request_id})}).catch(()=>{});
 });
