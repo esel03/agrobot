@@ -64,7 +64,7 @@ def restricted(app, ticket):
             return await reject(scope, receive, send)
         # Only the explicitly mounted, isolated demonstration workspace is public.
         if ticket is None:
-            if req.url.path == '/_enter' or '/iphone' in req.url.path:
+            if req.url.path == '/_enter':
                 return await reject(scope, receive, send)
             return await app(scope, receive, send)
         # Public receiver only. Studio, campaign API and operations still require the owner.
@@ -122,8 +122,6 @@ def application():
             raise RuntimeError('Public sandbox isolation')
         demo = create_app(DEMO/'session.sqlite', owner_id='local', studio=models,
                           allow_training=True, allow_stock=True, executor=None)
-        if any('/iphone' in getattr(route, 'path', '') for route in demo.routes):
-            raise RuntimeError('Private phone cannot be exposed in a demo')
         demo.state.public_demo = True
         return demo
     private.mkdir(mode=0o700)

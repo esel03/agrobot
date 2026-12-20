@@ -774,13 +774,13 @@ function render(){
   if(S.page===1&&S.tab==='contacts')url.searchParams.set('tab','contacts');
   else url.searchParams.delete('tab');
   history.replaceState(null,'',url);
-  detachPhone();browserPhoneView?.detach();browserPhoneView=null;
+  browserPhoneView?.detach();browserPhoneView=null;
   cancelOverview();renderHeader();
     renderTree();
   if(!S.tree.managers.length) {
     root.innerHTML=`<section class="welcome"><div><div class="kicker">Голосовые кампании</div><h1>Создайте первого<br>ИИ-менеджера</h1>
       <p>Настройте голос, добавьте сценарий и подготовьте базу контактов для первой кампании.</p>
-      <div class="actions">${browserPhoneLink()}${S.tree.studio.iphone?button("iphone-example","Открыть пример для звонка","phone","","primary"):""}${button('new-manager','Создать менеджера','plus','','primary large')}${button('templates','Шаблоны','file','','flat')}</div></div>
+      <div class="actions">${browserPhoneLink()}${button('new-manager','Создать менеджера','plus','','primary large')}${button('templates','Шаблоны','file','','flat')}</div></div>
       <div class="ux-voice">${wave()}</div></section>
       <section class="guide">${[['team','Определите роль','Выберите отрасль и представление менеджера.'],['file','Составьте сценарий','Задайте вопросы, поля карточки и правила.'],['phone','Подготовьте очередь','Проверьте контакты и расписание перед запуском.']].map(([g,title,t])=>`<div>${icon(g)}<h3>${title}</h3><p>${t}</p></div>`).join('')}</section>`;
     return;
@@ -789,12 +789,10 @@ if(!S.c){
     const profile=S.page===0;
     root.innerHTML=`${head(esc(S.manager.name),profile?formButtons():button('tree','Выбрать кампанию','team'),'Профиль ИИ-менеджера')}<div class="legacy">${profile?configuration():empty('Выберите кампанию','Откройте её в списке менеджеров или создайте новую.',button('new-campaign','Создать кампанию','plus',S.manager.id,'primary'))}</div>`;
     if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
-    if(S.tree.studio.iphone&&!S.tree.managers.some(m=>m.campaigns.length))root.insertAdjacentHTML('beforeend',button('iphone-example','Открыть пример для звонка','phone','','primary'));
     return;
   }
-  root.innerHTML=(S.tree.studio.iphone?'<section class="iphone box row" id="iphone" aria-label="Звонок на iPhone"></section>':'')+[editorPage,queuePage,resultsUI,journalUI][S.page]();
-  if(S.tree.studio.iphone)attachPhone();
-  else if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
+  root.innerHTML=[editorPage,queuePage,resultsUI,journalUI][S.page]();
+  if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
   if(S.tree.studio?.public_demo)root.insertAdjacentHTML('afterbegin',
     '<p class="sm muted" role="note">Открытая тестовая студия · Используйте только вымышленные номера и данные. Звонки поступают в браузер.</p>');
   if(S.page===0)editorAfterRender();
@@ -803,138 +801,7 @@ if(!S.c){
 
 }
 
-// The only source of call state is the server. Restoring a page issues GETs only.
-let phoneView=null, exampleCommand;
-async function openPhoneExample(){
-  if(!canLeave())return;
-  exampleCommand??=uuid();
-  const result=await api('/iphone/example','POST',{command_id:exampleCommand,confirm:true});
-  if(!result?.mid||!result?.cid)throw Error('Не удалось открыть пример. Обновите список кампаний.');
-  await reload(result.mid,result.cid,0);
-  exampleCommand=null;
-  flash('Пример готов. Откройте Linphone и нажмите «Позвонить на iPhone».');
-}
-function detachPhone(){
-  phoneView?.detach();
-  phoneView=null;
-}
-function attachPhone(){
-  const c=S.c, path=campaign('/iphone'), bar=$('#iphone');
-  let state=null, timer, reader, sending=false;
-  bar.innerHTML=`<div class="iphone-info">${icon('phone')}<div><strong>Linphone · iPhone</strong>
-    <p class="hint" role="status" aria-atomic="true">Проверяем подключение…</p>
-    <div class="iphone-example" hidden><span class="hint">Нужен диалог с ценами?</span>
-      ${button('iphone-example','Открыть пример для звонка','','','flat small')}</div></div></div>
-    <div class="actions">${button('iphone-check','Проверить','refresh','','small flat','hidden')}
-    ${button('iphone-start','Позвонить на iPhone','','','primary','disabled aria-haspopup="dialog"')}
-    ${button('iphone-stop','Завершить звонок','phone','','danger','hidden')}${browserPhoneLink()}</div>`;
-  const start=bar.querySelector('[data-act=iphone-start]'), stop=bar.querySelector('[data-act=iphone-stop]');
-  const check=bar.querySelector('[data-act=iphone-check]'), hint=bar.querySelector('[role=status]');
-  const example=bar.querySelector('.iphone-example');
-  const priceSource=data=>list(data?.sources).find(s=>s.id&&s.id===c.published_source_id&&list(s.rows).length);
-  const mounted=()=>bar.isConnected&&S.c===c;
-  function detach(){
-    clearTimeout(timer);
-    reader?.abort();
-  }
-  function display(text,ready=false){
-    if(!mounted())return;
-    if(text!==hint.textContent)hint.textContent=text;
-    const active=state?.active===true&&!!state.call_id;
-    bar.classList.toggle('on-call',active);
-    stop.hidden=!active;stop.disabled=sending;stop.dataset.id=active?state.call_id:'';
-    start.hidden=active;start.disabled=!ready||sending;
-    check.hidden=active||sending||!c.published_version;
-    example.hidden=active||sending||!!priceSource(state);
-  }
-  function show(data){
-    if(!mounted())return;
-    if(typeof data?.active!=='boolean'||(data.active&&!data.call_id))
-      throw Error('Сервер не подтвердил состояние звонка.');
-    state=data;
-    const published=!!c.published_version;
-    const versionOK=published&&data.config_version===c.published_version;
-    const ready=versionOK&&data.available===true&&!data.active;
-    const note=data.active?(data.message||'Вызов активен'):
-      !published?'Опубликуйте кампанию, чтобы позвонить.':
-      !versionOK&&data.available?'Кампания изменилась. Обновите данные.':
-      !ready?(data.reason||data.message||'Включите WireGuard и откройте Linphone.'):
-      data.message||'Телефон подключён';
-    display([note,data.turns>0?'Реплик собеседника — '+data.turns:'',
-      ready&&data.voice?'Голос — '+data.voice:''].filter(Boolean).join(' · '),ready);
-    if(data.active)timer=setTimeout(refresh,1800);
-  }
-  async function refresh(){
-    if(!mounted()||sending)return;
-    detach();
-    const ctrl=reader=new AbortController();
-    const deadline=setTimeout(()=>ctrl.abort(),12000);
-    try{
-      const data=await api(path,'GET',undefined,false,ctrl.signal);
-      if(reader!==ctrl||!mounted()||sending)return;
-      show(data);
-      return data;
-    }catch(error){
-      if(reader!==ctrl||!mounted()||sending)return;
-      display('Состояние звонка неизвестно. '+error.message);
-      if(state?.active)timer=setTimeout(refresh,3500);
-    }finally{
-      clearTimeout(deadline);
-      if(reader===ctrl)reader=null;
-    }
-  }
-  async function send(suffix,body){
-    if(!mounted()||sending)return;
-    detach();reader=null;
-    sending=true;
-    display(suffix?'Завершаем звонок…':'Вызываем iPhone…');
-    const ctrl=new AbortController(), deadline=setTimeout(()=>ctrl.abort(),25000);
-    try{
-      const data=await api(path+suffix,'POST',body,false,ctrl.signal);
-      sending=false;
-      show(data);
-    }catch(error){
-      // A timeout may happen after the PBX has accepted a call. Never repeat the POST.
-      sending=false;
-      display('Проверяем состояние звонка…');
-      await refresh();
-      throw error;
-    }finally{clearTimeout(deadline);}
-  }
-  async function confirmCall(){
-    const data=await refresh();
-    if(!data||start.disabled||data.active||!mounted())return;
-    const source=priceSource(data);
-    const stock=stockReady(), command_id=uuid();
-    const price=source?`<details class="iphone-price"><summary>Прайс · ${esc(source.name||source.id)}</summary>
-      ${priceRows(source.rows)}</details>
-      <label class="check"><input type="checkbox" name="price">Разрешаю назвать цены из этого прайса во время звонка</label>`:'';
-    const inventory=stock?'<label class="check"><input type="checkbox" name="stock">Разрешаю проверить наличие на учебном складе без бронирования</label>':'';
-    dialog('Позвонить на iPhone?',`<p>Оставьте Linphone открытым на iPhone. Бот позвонит один раз через Asterisk. Повторного набора и обзвона контактов не будет.</p>
-      <dl><dt>Кампания</dt><dd>${esc(c.name)} · версия ${esc(data.config_version)}</dd>
-      <dt>Менеджер</dt><dd>${esc(S.manager.name)}</dd><dt>Голос</dt><dd>${esc(data.voice)}</dd></dl>
-      ${S.dirty?'<p class="dirty">В звонке прозвучит опубликованная версия. Несохранённые изменения в неё не входят.</p>':''}
-      ${price}${inventory}
-      <p class="hint">Это тестовый разговор без оформления сделок и изменений во внешних системах. Завершить его можно здесь или на телефоне.</p>`,
-      'Позвонить сейчас',async(form,element)=>{
-        if(!mounted()||data.config_version!==S.c.published_version)
-          throw Error('Версия кампании изменилась. Проверьте настройки звонка заново.');
-        element.querySelector('[type=submit]').disabled=true;
-        modal.close();
-        await send('',{command_id,config_version:data.config_version,confirm:true,
-          ...(data.manager_version!=null?{manager_version:data.manager_version}:{}),
-          source_id:source&&form.has('price')?source.id:null,
-          ...(stock&&form.has('stock')?{check_stock:true}:{})});
-      });
-  }
-  phoneView={detach,refresh,confirmCall,stop(id){
-    if(id&&state?.active&&id===state.call_id)return send('/stop',{call_id:id});
-    return refresh();
-  }};
-  void refresh();
-}
-
-// Browser test calls are independent of queue runs and the physical iPhone.
+// Browser test calls are independent of queue runs. Restoring a page issues GETs only.
 let browserPhoneView=null;
 function browserPhoneLink(){
   return S.tree.studio?.browser_phone
@@ -1077,10 +944,9 @@ function attachBrowserPhone(){
 }
 
 window.addEventListener('pageshow',event=>{
-  if(event.persisted){void phoneView?.refresh();void browserPhoneView?.refresh();}
+  if(event.persisted)void browserPhoneView?.refresh();
 });
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden&&!modal.open)void phoneView?.refresh();
   if(!document.hidden&&!modal.open&&!busy)void browserPhoneView?.refresh();
 });
 
@@ -1977,10 +1843,6 @@ async function handle(act,id,b) {
   if(act==='browser-refresh')return b?.closest('.bp-confirm')
     ?browserPhoneView?.confirmCall(b.form):browserPhoneView?.refresh();
   if(act==='browser-stop')return browserPhoneView?.stop(id);
-  if(act==='iphone-example')return openPhoneExample();
-  if(act==='iphone-check')return phoneView?.refresh();
-  if(act==='iphone-start')return phoneView?.confirmCall();
-  if(act==='iphone-stop')return phoneView?.stop(id);
   if(act.startsWith('training-'))return trainingAction(act,id);
   switch(act){
     case 'journal-mode':return id==='training'?trainingPage():goPage(3);
@@ -2271,7 +2133,7 @@ const uxNav=()=>['ИИ-менеджеры и кампании','Телефони
 function renderHeader(){
  const dark=document.documentElement.dataset.theme==='dark',name=esc(S.c?.name||S.manager?.name||'Выбрать кампанию');
  const context=btn('tree',ic('cube','cube')+'<span class="ellipsis">'+name+'</span>'+ic('switch'),'','context toggle','aria-controls="sidebar" aria-expanded="false" aria-label="Выбрать кампанию. '+name+'"');
- const state=S.tree.studio?.dial||S.tree.studio?.iphone||S.tree.studio?.browser_phone?ic('phone')+'Телефония':ic('off')+'Набор выключен';
+ const state=S.tree.studio?.dial||S.tree.studio?.browser_phone?ic('phone')+'Телефония':ic('off')+'Набор выключен';
  $('header').innerHTML=`<div class="mast flex">${brand}<span class="vline desktop"></span><div class="desktop">${context}</div><div class="flex navbar"><span class="badge">${['127.0.0.1','localhost','[::1]'].includes(location.hostname)?'Локально':'Студия'}</span><span class="flex muted sm desktop">${state}</span><span class="vline desktop"></span>${S.c?btn('ux-sim','Тест разговора','wave','btn small desktop demo-invite'):''}${ib('ux-theme',dark?'Светлая тема':'Тёмная тема',dark?'sun':'moon')}${ib('ux-help','О студии','help','iconbtn desktop')}${ib('ux-menu','Разделы','menu','mobile iconbtn')}</div></div><div class="mobile mobilebar">${context}<span class="muted state">${state}</span></div><nav id="nav" class="nav" aria-label="Разделы">${uxNav()}</nav>`;
  $('meta[name=theme-color]').content=dark?'#090909':'#fafafa';
 }

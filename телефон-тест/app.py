@@ -13,7 +13,9 @@ from fastapi.responses import FileResponse
 
 from agrobot.api_campaigns import Conflict, version
 from agrobot.api_studio import _publish_state
-from agrobot.phone_api import Conversation, PhoneDialogue, Duplex, command, narrow
+from agrobot.phone_api import Conversation, command, narrow
+from agrobot.phone_dialogue import PhoneDialogue
+from agrobot.phone_stream import Duplex
 from agrobot.phones import normalize_phone
 
 ROUTE = '/api/campaigns/{cid}/browser-phone'

@@ -80,12 +80,8 @@ for name in ('index.html','phone.css','audio.js','phone.js'):
     data['handset/'+name]=(phone/name).read_bytes()
 web=data['web.py'].decode()
 assert web.count('    return app\n')==1
-phone_hook='' if public_demo else '    from .phone_api import install\n    install(app,service,studio)\n'
-web=web.replace('    return app\n',phone_hook+
+web=web.replace('    return app\n',
                 '    from .handsets import install as install_phones\n    install_phones(app,service,studio)\n    return app\n')
-if public_demo:
-    if 'install(app,service,studio)' in web:
-        raise RuntimeError('No private phone routes in the public workspace')
 if sales:
     web=web.replace('    return app\n','''    from . import sales_probe, routed_probe, character_probe, card_probe, neutral_probe
     results = []
@@ -128,16 +124,12 @@ try:
     args=remote['runtime'](work)
     login=b'' if public_demo else secrets.token_hex(32).encode()
     mount=['--ro-bind','/run/agrobot-handsets','/handsets']
-    if not public_demo:
-        mount+=['--ro-bind','/run/agrobot-call52','/phone']
     if public_demo:
         db=demo_state/'session.sqlite'
         if db.resolve()!=db or not db.is_file() or db.stat().st_nlink!=1 or db.stat().st_uid!=os.getuid():
             raise ValueError('Missing isolated demo database')
         mount+=['--bind',demo_state,'/public_demo']
-    elif probe:
-        mount+=['--ro-bind',release/'asterisk/probe52.conf','/phone_probe']
-    else:
+    elif not probe:
         mount+=['--bind',store/'state','/campaign_db']
     if bench:
         mount+=['--ro-bind',release/'compare_calls.py','/bench52']

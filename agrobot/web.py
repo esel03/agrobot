@@ -192,7 +192,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     @app.get('/api/tree')
     def tree():
         paths = {getattr(route, 'path', None) for route in app.routes}
-        capabilities = dict(studio.capabilities(), iphone=_C + '/iphone' in paths,
+        capabilities = dict(studio.capabilities(),
                             browser_phone=_C + '/browser-phone' in paths,
                             public_demo=getattr(app.state, 'public_demo', False),
                             training=training is not None, stock=stock is not None)

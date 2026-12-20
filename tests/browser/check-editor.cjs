@@ -127,7 +127,7 @@ async function controls(p,tree){
   await disclosure(p,'versions');await click(p,'reassign');await p.locator('#dialog[open]').waitFor();assert.match(await p.locator('#dialog').innerText(),/Права/);await close(p);
   await tab(p,'simulate');await p.locator('#sample-form').waitFor();
   assert.equal(await action(p,'training-list').count(),tree.studio.training?1:0);
-  assert.equal(await action(p,'iphone-call').count(),0);
+  assert.equal(await action(p,'q-browser-call').count(),0);
   await tab(p,'dialogue');await click(p,'manager',seed.manager);
   await bind(p,'p.identity.name').waitFor();
   const mgr=tree.managers.find(m=>m.id===seed.manager);
@@ -275,7 +275,7 @@ async function alternatives(p){
   try{
     p=await page(b);
     const tree=await get(p,'/api/tree');
-    assert(!tree.studio.iphone&&!tree.studio.training&&!tree.studio.stock,'Нужен изолированный стенд');
+    assert(!tree.studio.browser_phone&&!tree.studio.training&&!tree.studio.stock,'Нужен изолированный стенд');
     assert(tree.managers.some(m=>m.id===seed.manager&&m.campaigns.some(c=>c.id===seed.campaign)));
     if(!process.argv.includes('--responsive')){
       await controls(p,tree);
@@ -283,7 +283,7 @@ async function alternatives(p){
       await alternatives(p);
     }
     await responsive(b);
-    assert.equal(results.api.filter(r=>/\/(dialogue|commands|iphone|voice|transcribe)(\/|$)/.test(r[1])).length,0);
+    assert.equal(results.api.filter(r=>/\/(dialogue|commands|browser-phone|voice|transcribe)(\/|$)/.test(r[1])).length,0);
     assert.deepEqual(results.errors,[]);
     passed('Без команд телефонии, внешних запросов модели, переполнений и ошибок страницы');
   }catch(e){
