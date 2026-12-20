@@ -100,13 +100,13 @@ class LineQuestions:
                                request['final']['text'], stop)
         return dict(reply, kind='question', references=[])
 
-    def frame(self, permit):
+    def frame(self, permit, *, checked=False):
         if self.dialogue.free:
             if permit['kind'] != 'free':
                 return True  # Original question or independently authorized reference.
             identity = self.dialogue.stage_free(permit['text'], identity=permit['response_id'])
             return self.dialogue.sent(identity,permit['response_id'],generation=permit['playback_epoch'])
-        if self.dialogue.before_audio():
+        if not checked and self.dialogue.before_audio():
             return False
         if not self.row or self.row['text'] != permit['text']:
             raise ValueError('unapproved question')

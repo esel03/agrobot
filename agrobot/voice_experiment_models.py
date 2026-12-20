@@ -56,18 +56,28 @@ def _digest(path):
 
 
 class _Piper:
-    def __init__(self, path):
+    def __init__(self, path, *, private=False):
         from piper_tts import PiperVoice
         path = Path(path).resolve(strict=True)
         config = Path(str(path) + '.json')
         self.version = _digest(path) + ':' + _digest(config)
-        self.voice = PiperVoice.load(str(path))
+        self.path = path
+        self.reserve_lock, self.reserve = Lock(), None
+        if private:
+            from .line_piper import load_private
+            self.voice = load_private(path)
+        else:
+            self.voice = PiperVoice.load(str(path))
         self.lock = Lock()
         self.calls = 0
 
     def capabilities(self):
         return dict(available=True, model='Piper', version=self.version,
                     mode='whole_phrase', free_synthesis=True)
+
+    @staticmethod
+    def parameters():
+        return dict(noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.25)
 
     def synthesize(self, text, stop):
         import numpy as np
@@ -85,8 +95,7 @@ class _Piper:
             with wave.open(wav, 'wb') as target:
                 self.calls += 1
                 from piper_tts.config import SynthesisConfig
-                self.voice.synthesize_wav(text, target, syn_config=SynthesisConfig(
-                    noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.25))
+                self.voice.synthesize_wav(text, target, syn_config=SynthesisConfig(**self.parameters()))
         finally:
             self.lock.release()
         if stop.is_set():

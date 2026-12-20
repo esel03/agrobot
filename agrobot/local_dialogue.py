@@ -853,6 +853,13 @@ class DialogueSession:
                 return await self._abort(work,'unsupported_answer')
         elif not _supported(answer, request, state) or (work.selection and answer['kind'] != 'question'):
             return await self._abort(work, 'unsupported_answer')
+        if self._line_speed is not None and self._individual is not None and not free_turn:
+            # First validate the live answer and exact permitted question. A map
+            # entry replaces only its PCM, never question selection or evidence.
+            choice = self._line_speed.take(work)
+            if (choice is not None and choice.source == 'map' and choice.audio
+                    and choice.text == answer['text'] and answer['kind'] == 'question'):
+                work.choice = choice
         work.draft = address | answer
         self._record(work, 'draft_checked', references=answer['references'], question_id=answer['question_id'])
         return dict(status='proposed', reason=None, draft=deepcopy(work.draft))
@@ -869,6 +876,16 @@ class DialogueSession:
 
     def _voice_source(self, work):
         """Called on the owning loop only after the normal audio commit."""
+        choice = work.choice
+        if choice and choice.audio:
+            from .line_piper import pcm_frames
+            from .audio_frames import FRAME_BYTES
+            from time import monotonic_ns
+            if (choice.text == work.permit['text'] and not len(choice.audio) % FRAME_BYTES
+                    and self._line_speed.synth and self._line_speed.synth.voice_key == choice.voice
+                    and choice.expires > monotonic_ns() and choice.valid()):
+                return self._tts.stream_frames, pcm_frames(choice.audio)
+            work.choice = None
         return self._tts.stream, work.permit['text']
 
     async def play(self, permit):

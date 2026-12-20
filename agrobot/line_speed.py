@@ -1,7 +1,11 @@
 """One loop owns the line. A prefix is never sent to the business handlers."""
 import asyncio
+from copy import deepcopy
+from time import monotonic_ns
 
+from . import speed_draft
 from .dual import digest
+from .line_piper import PrivateVoice, backend as backend_of_voice
 from .live_prefix import LivePrefix
 from .speed import Speed
 from .voice_experiment_models import WhisperPrefixes
@@ -17,7 +21,7 @@ def capabilities(stt=None, llm=None, tts=None):
                 and not backend._finite and stt.capabilities().get('partial') is True,
                 qwen=lm.get('available') is True and lm.get('model') == qwen.MODEL
                 and lm.get('version') == qwen.WEIGHTS,
-                piper=voice.get('available') is True and voice.get('model') == 'Piper'
+                piper=backend_of_voice(tts) is not None and voice.get('available') is True and voice.get('model') == 'Piper'
                 and voice.get('free_synthesis') is True)
 
 
@@ -38,6 +42,7 @@ def bind_speed(flow, who, speech, dialogue, dual, *, mark=None, limits=None):
     if speech.live_prefix is not None:
         speech.live_prefix.enabled = lambda: (line.speed.enabled and
             (line.speed.flags.get('partial') or line.speed.flags.get('adaptive')))
+    line.prime()
     return line.speed
 
 
@@ -47,6 +52,7 @@ class Engine:
         self.speech, self.dialogue = speech, dialogue
         self.flow, self.who = flow, who
         self.turn = None
+        self.synth = PrivateVoice(dialogue._tts) if caps['piper'] else None
         identity = dict(owner=who.owner_id, contact=who.contact_id, attempt=who.attempt_id,
                         session=who.session_id, line=who.line_id)
         self.speed = Speed(dual, who.campaign_id, 'engine', identity, caps,
@@ -63,6 +69,30 @@ class Engine:
         if work is self.dialogue._active or work is self.dialogue._sent:
             self.speech._pipe.interrupt(work.target, speech_started_ms=None, reason='speed_revoked')
 
+    def _args(self):
+        mapped = self.flow.individual
+        sources = self.flow.view(self.who, stopped=False).get('references', [])
+        return dict(script=mapped.script, sources=deepcopy(sources))
+
+    def prime(self):
+        mapped = self.flow.individual
+        if not (mapped and self.synth and self.speed.enabled and self.speed.flags.get('plan')):
+            return
+        try:
+            speed_draft.prime(self.speed, mapped.dialogue, self.synth, **self._args())
+        except Exception:
+            self.speed.note('miss',reason='map_unavailable')
+
+    def take(self, work):
+        if not (self.flow.individual and self.turn == work.final['turn_id'] and self.speed.enabled):
+            return None
+        try:
+            return speed_draft.take(self.speed, self.flow.individual.dialogue,
+                                    work.final['text'], **self._args())
+        except Exception:
+            self.speed.note('miss',reason='choice_unavailable')
+            return None
+
     def _context(self):
         view = self.flow.view(self.who, stopped=False)
         mapped = self.flow.individual
@@ -73,8 +103,9 @@ class Engine:
                         llm=self.dialogue._llm.capabilities(),
                         sources=digest(view.get('references', [])))
         if mapped is not None:
-            versions.update(queue=mapped.dialogue.queue_version,
-                            current_card=mapped.dialogue.scope['card'])
+            versions.update(
+                            current_card=mapped.dialogue.scope['card'],
+                            draft=speed_draft.state(mapped.dialogue, **self._args()))
         return versions
 
     def event(self, event):
@@ -87,6 +118,8 @@ class Engine:
             elif kind == 'final':
                 # Revoked privileges cannot be reinstated by a later reenabling.
                 # The sole business final remains authoritative, even on revocation.
+                if self.flow.individual is not None:
+                    speed_draft.capture(self.speed, self.flow.individual.dialogue, **self._args())
                 if not self.speed.final(turn, event['revision'], event['text'], self._context()):
                     self.speed.invalidate('stale_final')
 
@@ -113,19 +146,31 @@ class Engine:
                 await asyncio.sleep(.001)
             if not self.current(work):
                 return False
-            if self.flow.individual is not None and not self.flow.individual.frame(work.permit):
+            mapped = self.flow.individual
+            if mapped and not mapped.dialogue.free and mapped.dialogue.before_audio():
+                work.reselect = True
+                return False
+            if work.choice is not None and (not self.synth or work.choice.voice != self.synth.voice_key
+                    or work.choice.expires <= monotonic_ns() or not work.choice.valid()):
                 work.reselect = True
                 return False
             work.token = self.speed.authorize(work.final['turn_id'], *work.key,
                         current=lambda: self.current(work) and self.quiet(), choice=work.choice)
             if not work.token:
+                work.reselect = work.choice is not None and self.speed.enabled
                 return False
         # The callback obtains a single coroutine for this immutable frame only.
         # No scheduling point between the owner's check and entering send().
         pending = []
-        if not self.speed.frame(work.token, lambda: pending.append(send(payload)),
+        def submit():
+            if first and self.flow.individual is not None:
+                if not self.flow.individual.frame(work.permit, checked=True):
+                    raise ValueError('action invalidated')
+            pending.append(send(payload))
+        if not self.speed.frame(work.token, submit,
                                 current=lambda: self.current(work) and (not first or self.quiet()),
                                 deferred=True):
+            work.reselect = first and work.choice is not None and self.speed.enabled
             return False
         try:
             async with asyncio.timeout(.25):

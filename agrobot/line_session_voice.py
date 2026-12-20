@@ -141,6 +141,8 @@ async def _receipts(flow, who, pipe, speech, dialogue, permit, clock):
             _need(not pipe._active and pipe._output_key == work.target)
             pipe._output_key = None
             dialogue._sent = None
+            if speech.speed is not None:
+                speech.speed.prime()
             if question is not None:
                 await speech.event('question_delivered', clock(), **_address(who))
 
@@ -150,12 +152,14 @@ async def _respond(access, pipe, speech, dialogue, flow, final, clock):
     # No second submission of the underlying turn or its evidence.
     retry = await _render(access, pipe, speech, dialogue, flow, final, clock)
     if retry and flow.individual is not None and speech.published(final) and not pipe.revoked.is_set():
-        flow.individual.reselect()
-        if flow.individual.row is not None:
+        if not flow.individual.dialogue.free:
+            flow.individual.reselect()
+        if flow.individual.row is not None or flow.individual.dialogue.free:
             if await _render(access, pipe, speech, dialogue, flow, final, clock):
                 # Second invalidation drops the draft. The normal silence timer
                 # stays armed while the receiver waits for a new spoken turn.
-                flow.individual.reselect()
+                if not flow.individual.dialogue.free:
+                    flow.individual.reselect()
 
 
 async def _render(access, pipe, speech, dialogue, flow, final, clock):
