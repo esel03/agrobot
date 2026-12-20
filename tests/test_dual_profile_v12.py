@@ -78,6 +78,19 @@ class ProfileV12(unittest.TestCase):
         self.assertEqual('На вы.', self.read()['description'])
         self.assertIsNone(self.read()['proposal'])
 
+    def test_legacy_studio_and_rental_role(self):
+        cid = self.cids[0]
+        self.edit(instructions='я' * 351)
+        self.publish(cid)
+        self.assertEqual('я' * 351, self.read()['context']['studio']['instructions'])
+        self.submit('description', self.read(), description='На вы.')
+        self.assertEqual('я' * 351, self.read()['context']['studio']['instructions'])
+        self.assertEqual('я' * 350, self.read()['context']['phone']['instructions'])
+        self.edit(pace='Медленно')
+        with self.assertRaisesRegex(ValueError, 'телефонном канале'):
+            self.preview(cid)
+        profiles._validate_text({'role': 'Консультант по прокату'})
+
     def test_isolated_previews(self):
         self.assertEqual(3, len(profiles.EXERCISES))
         self.assertIn('заберёте', profiles.EXERCISES[1])

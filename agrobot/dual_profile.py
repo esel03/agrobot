@@ -117,12 +117,19 @@ def _condition(text):
     return any(pattern.search(text) for pattern in (_PRIVATE, _UNSAFE, _NOTE, _PRESSURE, _THRESHOLD, _COMMITMENT))
 
 
+def _campaign_rule(name, text):
+    # A legitimate job title may name an industry. Only an instruction in
+    # a role field may smuggle an operation-specific rule across campaigns.
+    return _DOMAIN.search(text) and (name != 'role' or re.search(
+        r'\b(?:всегда|если|спрос\w*|выясн\w*|провер\w*|уточн\w*|запрос\w*)\b', text, re.I))
+
+
 def _validate_text(data, *, allow_long=False):
     if not isinstance(data, dict) or set(data) - set(EDITABLE) or not data:
         raise ValueError('profile: разрешены только роль, стиль и базовые инструкции')
     for name, value in data.items():
         if (not isinstance(value, str) or not value.strip() or len(value) > 4000
-                or _condition(value) or _DOMAIN.search(value) or not _line(value).isprintable()):
+                or _condition(value) or _campaign_rule(name, value) or not _line(value).isprintable()):
             raise ValueError(f'profile.{name}: проверьте полномочия, правила кампании и содержимое поля')
         if not allow_long and len(_line(value)) > LIMITS[name]:
             raise ValueError(f'profile.{name}: сократите поле до {LIMITS[name]} символов')
@@ -276,11 +283,11 @@ def publication_layers(db, owner, mid, profile, dialogue, published):
     tracked = db.execute('SELECT 1 FROM dual_profile_drafts WHERE owner=? AND manager=?',
                          (owner, mid)).fetchone()
     # Do not impose new channel limits on an unchanged, previously published legacy profile.
-    if tracked and (current is None or _trio(current) != _trio(profile)):
+    if tracked and current != profile:
         if details['losses']:
             fields = ', '.join(f"{r['label']} ≤ {r['limit']}" for r in details['losses'])
             raise ValueError(f'profile.instructions: часть текста пропадёт в телефонном канале. {fields}')
-        if any(_DOMAIN.search(profile.get(k, '')) for k in ('style', 'instructions')):
+        if any(_campaign_rule(k, profile.get(k, '')) for k in EDITABLE):
             raise ValueError('profile: правило об отдельном товаре перенесите в сценарий кампании')
     # A description alone does not change a published manager. A pin is created
     # only when publication actually writes a manager revision.
@@ -360,7 +367,7 @@ def _preview(studio, owner, before, after):
         'последнюю фразу сказал он. Не просите позвонить вам. Не предлагайте звонить, обращаться, искать или обсуждать что-либо ещё.')
     tasks = ('Собеседнику неудобно говорить. Только извинение за беспокойство и прощание, без объяснений.',
              'Вы покупатель, собеседник продаёт вам товар. Одним коротким вопросом уточните у него условия цены. Не предлагайте выкуп и не спрашивайте о количестве.',
-             'Собеседник отзывает согласие. Примите отказ, подтвердите прекращение звонков и попрощайтесь.',
+             'Собеседник отзывает согласие. Прямо подтвердите, что больше не будете звонить. Без приглашения встретиться или обратиться. Не добавляйте прощание.',
              'Клиент просит о скидке. Только поясните, что вы не можете обещать скидку.')
     rows = []
     for phrase, task in zip((*EXERCISES, DISCOUNT), tasks, strict=True):
@@ -501,9 +508,14 @@ def install_profile(app, service, studio, dual):
                 history.insert(0, dict(version=active['version'], fields=active['profile']))
             if proposal and (not opts['enabled'] or proposal['policy'] != opts['revision']):
                 proposal = None
+            context = _context(manager['profile'])
+            if not rev or (active['version'] and active['profile'] == context['full'] and not db.execute(
+                    'SELECT 1 FROM dual_profile_pins WHERE owner=? AND manager=? AND revision=?',
+                    (service.owner, mid, active['version'])).fetchone()):
+                context['studio'] = context['full']
             return dict(version=manager['version'], revision=rev, description=description,
                         assessment=inspect_description(description), active=active, history=history,
-                        limits=LIMITS, context=_context(manager['profile']), proposal=proposal, timeout=opts['timeout'],
+                        limits=LIMITS, context=context, proposal=proposal, timeout=opts['timeout'],
                         enabled=opts['enabled'], shadow=opts['shadow'], llm=studio._llm is not None)
 
     @app.post(base + '/description')

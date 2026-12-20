@@ -37,13 +37,21 @@ window.managerAssistant = (() => {
       <details><summary>Отобранные условия</summary>${rules(data.example)}</details>
       </div>`;
   }
-  function compareText(old,fields){
+  function compareText(old,fields,proposal){
     const changes=[];
     for(const [key,name] of Object.entries(names)){
       const split=s=>(s||'').split(/(?<=[.!?;])\s+|\n+/).map(v=>v.trim()).filter(Boolean);
       const left=split(old[key]), right=split(fields[key]);
-      for(const row of left)if(!right.includes(row))changes.push(`<p>${name} · <del>${esc(row)}</del> · прежняя редакция</p>`);
-      for(const row of right)if(!left.includes(row))changes.push(`<p>${name} · <ins>${esc(row)}</ins></p>`);
+      const reason=(row,removing)=>{
+        if(!proposal)return removing?'прежняя редакция':'выбранная редакция';
+        if(fields[key]!==proposal[key])return 'ваша правка';
+        if(removing)return 'модель предложила исключить из прежней редакции';
+        const refs=key==='instructions'?proposal.rules.filter(r=>row.includes(r.text)||r.text.includes(row)):[];
+        return refs.map(r=>r.kind==='wish'?'ваше пожелание «'+r.source+'»':
+          r.kind==='platform'?'правило платформы':'дополнение модели').join(', ')||'дополнение модели';
+      };
+      for(const row of left)if(!right.includes(row))changes.push(`<p>${name} · <del>${esc(row)}</del> · ${esc(reason(row,true))}</p>`);
+      for(const row of right)if(!left.includes(row))changes.push(`<p>${name} · <ins>${esc(row)}</ins> · ${esc(reason(row,false))}</p>`);
     }
     return changes.join('')||'<p class="hint">Текст совпадает с текущей редакцией.</p>';
   }
@@ -63,7 +71,7 @@ window.managerAssistant = (() => {
         `<label class="check"><input type="checkbox" data-ma-use="${k}" checked> ${label}</label>
         <textarea aria-label="Предложение · ${label}" rows="${k==='instructions'?5:2}" data-ma-field="${k}">${esc(p[k])}</textarea>`).join('')}</article>
       </div>
-      <div id="ma-changes">${compareText(d.active.profile,p)}</div>
+      <div id="ma-changes">${compareText(d.active.profile,p,p)}</div>
       ${origins(p)}
       ${p.examples.length?`<details><summary>Примеры DeepSeek · без запуска Qwen</summary>${p.examples.map(x=>`<p>${esc(x)}</p>`).join('')}</details>`:''}
       ${p.conflicts.map((c,i)=>`<div class="ma-warning">${select(c.question,'resolution'+i,[['','Выберите ответ'],...c.options.map(v=>[v,v])])}</div>`).join('')}
@@ -143,7 +151,7 @@ window.managerAssistant = (() => {
       update();
       if(event.target.matches('[data-ma-field],[data-ma-use]')){
         const chosen={...S.p,...patch()};
-        one('#ma-changes').innerHTML=compareText(d.active.profile,chosen)+
+        one('#ma-changes').innerHTML=compareText(d.active.profile,chosen,d.proposal?.result)+
           (edited()?'<p class="hint">Есть ваши ручные изменения.</p>':'');
         one('#ma-proposed-context').textContent='Для сверки итогового текста нажмите «Сравнить ответы Qwen».';
         one('#ma-answers').replaceChildren();
