@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+import os
 from threading import RLock, Timer
 from time import time, monotonic, sleep
 from math import isfinite
@@ -44,6 +45,34 @@ CREATE TABLE IF NOT EXISTS dual_annotations(
  field TEXT NOT NULL, item TEXT, disposition TEXT NOT NULL, stamp REAL NOT NULL,
  PRIMARY KEY(owner,decision,version));
 """
+
+
+def _worker(pid):
+    """Linux instance evidence for a request left pending by an abrupt exit.
+    Unknown hosts and restricted procfs never authorize a second worker.
+    """
+    if type(pid) is not int or pid <= 0 or not Path('/proc/self/stat').is_file():
+        return None
+    try:
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        record = Path('/proc',str(pid),'stat')
+        try:
+            fields = record.read_text().rsplit(')',1)[1].split()
+        except ProcessLookupError:
+            return False
+        except FileNotFoundError:
+            return False if not Path('/proc',str(pid)).exists() else None
+        return False if fields[0] == 'Z' else dict(pid=pid, boot=boot, start=fields[19])
+    except (OSError,ValueError,IndexError):
+        return None
+
+
+def _abandoned(row):
+    saved = json.loads(row['binding']).get('_worker')
+    if not isinstance(saved,dict):
+        return False
+    current = _worker(saved.get('pid'))
+    return current is not None and current != saved
 
 
 class DualError(ValueError):
@@ -302,9 +331,11 @@ class Dual:
                     if prior['state'] == 'done' and prior['expires'] >= time() and prior['result']:
                         self._audit(db, campaign, operation, rev, job, 'cached', started)
                         return json.loads(prior['result'])
-                    if prior['state'] == 'pending':
+                    resume = (operation == 'call_review' and prior['state'] == 'pending'
+                              and _abandoned(prior))
+                    if prior['state'] == 'pending' and not resume:
                         raise DualError('pending')
-                    if prior['state'] != 'interrupted' or operation != 'call_review':
+                    if not resume and (prior['state'] != 'interrupted' or operation != 'call_review'):
                         raise DualError('deadline' if prior['state'] == 'deadline' else 'already_closed')
                     deadline = min(deadline, monotonic() + prior['deadline'] - time())
                     db.execute('DELETE FROM dual_jobs WHERE owner=? AND job=?', (self.owner, job))
@@ -312,7 +343,9 @@ class Dual:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise DualError('deadline')
-                address = scope if binding is None else dict(scope, binding=binding)
+                address = dict(scope) if binding is None else dict(scope, binding=binding)
+                if operation == 'call_review':
+                    address['_worker'] = _worker(os.getpid())
                 db.execute('INSERT INTO dual_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
                            (self.owner, job, operation, campaign, rev, encode(address), fingerprint, alias,
                             'pending', now, now+remaining, now+opts['retention_hours']*3600))

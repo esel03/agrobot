@@ -228,6 +228,23 @@ def _project(snapshot, opts, salt):
     return payload, ids, fragments
 
 
+def _addressed(snapshot, turn, path, item):
+    previous = turn['number']-1
+    events = [d for d in snapshot['deliveries'] if d.get('turn_number') == previous]
+    if len(events) < 2:
+        return False
+    start, done = events[-2:]
+    if (start.get('kind') != 'playback_started' or done.get('kind') != 'playback_done'
+            or done.get('path') != path or done.get('item_id') != item
+            or not all(done.get(k) for k in ('text','question_id','response_id'))
+            or snapshot.get('evidence_version') == 2 and type(done.get('generation')) is not int):
+        return False
+    if not all(_same(start.get(k), done.get(k)) for k in
+               ('question_id','response_id','generation','text','path','item_id','fields')):
+        return False
+    return sum(d.get('response_id') == done['response_id'] for d in snapshot['deliveries']) == 2
+
+
 def _decisions(result, ids, fragments, snapshot):
     proposed = result['decisions']
     if type(proposed) is not list or len(proposed) > len(ids):
@@ -262,9 +279,10 @@ def _decisions(result, ids, fragments, snapshot):
             continue
         # A bare free-text fragment is not an address. Require an actually delivered
         # question for free text, and an unambiguous item for all automatic recovery.
-        addressed = [d for d in snapshot['deliveries'] if d['kind'] == 'playback_done'
-                     and d['turn_number'] == turn['number']-1 and d.get('path') == path
-                     and d.get('item_id') == item]
+        addressed = _addressed(snapshot, turn, path, item)
+        # A partial transcript cannot exclude a later withdrawal or missing context.
+        if snapshot.get('partial') or snapshot.get('source_gap'):
+            continue
         if (spec['type'] == 'string' or len(_rows(snapshot['card'], path)) != 1) and not addressed:
             note['verdict'] = 'ambiguous'
             continue
@@ -287,8 +305,12 @@ def _review(dual, scope, snapshot, event, salt):
         if not ids or not turns:
             raise DualError('nothing_permitted')
         outcome['partial'] = payload['partial']
+        outcome['coverage'] = dict(included=len(turns), total=len(snapshot['turns']),
+                                   first=min(t['number'] for t in turns.values()),
+                                   last=max(t['number'] for t in turns.values()))
         data = dual.request('call_review', scope=scope, event=event, version=digest(snapshot),
                             payload=payload, instruction=_INSTRUCTION,
+                            binding=dict(packet=event, snapshot=salt),
                             validate=lambda result: _decisions(result, ids, turns, snapshot))
         if not dual.current('call_review', scope['campaign'], opts['revision']):
             raise DualError('revoked')
@@ -539,7 +561,7 @@ def apply(db, row, inputs, projection, prepared):
             or snap['schema'] != view['blocks']['schema']):
         raise ValueError('stale_packet')
     review = deepcopy(prepared['review'])
-    if review['state'] == 'checked' and not prepared['operation'].current(
+    if review['state'] in ('checked','shadow') and not prepared['operation'].current(
             'call_review', scope['campaign'], review['revision'], db=db):
         review.update(state='revoked', decisions=[], partial=True)
     if snap.get('source_gap'):
