@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from threading import RLock, Timer
 from time import time, monotonic
+from math import isfinite
 from uuid import uuid4
 
 from .data_policy import dual_field, dual_project
@@ -107,24 +108,63 @@ def _access(config, owner, operation, campaign):
     return dict(mode=mode, recipient='deepseek', enabled=True, fields=fields,
                 shadow=rule.get('shadow', False) or local.get('shadow', False),
                 required=rule.get('required', False) or local.get('required', False),
-                timeout=timeout, limit=limit, retention_hours=keep)
+                timeout=min(timeout, TIMEOUT[operation]), limit=limit, retention_hours=keep)
 
 
 class Dual:
-    def __init__(self, path, owner, *, config=None, broker=None):
+    def __init__(self, path, owner, *, config=None, broker=None, transport=None):
         self.path, self.owner = Path(path).resolve(), owner
         self._config = deepcopy(config or {})
         self._key = self._config.pop('api_key', None)
         self._broker = broker
+        self._transport = transport
+        if transport is not None and (broker is not None or self._key or not callable(transport)):
+            raise ValueError('isolated transport only')
         if broker is not None and self._key:
             raise ValueError('ambiguous provider')
         self._lock, self._active = RLock(), {}
         with closing(self.connect()) as db, db:
             db.executescript(_SCHEMA)
-            db.execute("UPDATE dual_jobs SET result=NULL,state='expired' WHERE owner=? AND expires<? AND result IS NOT NULL",
-                       (owner, time()))
-            db.execute("UPDATE dual_jobs SET state='interrupted' WHERE owner=? AND state='pending' AND deadline<?",
-                       (owner, time()))
+            self._expire(db)
+
+    def _expire(self, db):
+        now = time()
+        db.execute("UPDATE dual_jobs SET result=NULL,state='expired' WHERE owner=? AND expires<=? AND result IS NOT NULL",
+                   (self.owner, now))
+        db.execute("UPDATE dual_jobs SET state='deadline' WHERE owner=? AND state IN ('pending','interrupted') AND deadline<=?",
+                   (self.owner, now))
+        db.execute("DELETE FROM dual_audit WHERE owner=? AND stamp<?", (self.owner, now - 30*86400))
+        # Keep a digest tombstone so a replay cannot create a fresh remote job.
+        db.execute("UPDATE dual_jobs SET binding='{}' WHERE owner=? AND expires<=? AND binding!='{}'", (self.owner, now))
+
+    def cleanup(self):
+        with closing(self.connect()) as db, db:
+            self._expire(db)
+
+    def _identity(self, operation, scope, event, version, binding):
+        parts = [self.owner, operation, scope, event, version]
+        if binding is not None:
+            if (type(binding) is not dict or not 1 <= len(binding) <= 24
+                    or any(type(k) is not str or not k.isidentifier() or len(k) > 48
+                           or type(v) not in (str,int) or not str(v).strip() or len(str(v)) > 512
+                           for k,v in binding.items())):
+                raise DualError('invalid_binding')
+            parts.append(binding)
+        return digest(parts)
+
+    def cancel(self, operation, *, scope, event, version, binding=None):
+        job = self._identity(operation, scope, event, version, binding)
+        with handoff, self._lock, closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT request_alias FROM dual_jobs WHERE owner=? AND job=? AND state IN ('pending','done')",
+                             (self.owner, job)).fetchone()
+            if not row:
+                return False
+            db.execute("UPDATE dual_jobs SET state='cancelled',result=NULL WHERE owner=? AND job=?", (self.owner, job))
+            active = self._active.get(row[0])
+            if active:
+                active[2].cancel()
+            return True
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=3)
@@ -191,8 +231,14 @@ class Dual:
                       VALUES(?,?,?,?,?,?,?,?,?,?)''', (self.owner, campaign, op, rev, job, time(), reason,
                                                     sent, round((monotonic()-start)*1000), encode(usage or {})))
 
-    def request(self, operation, *, scope, event, version, payload, instruction, validate):
+    def request(self, operation, *, scope, event, version, payload, instruction, validate,
+                binding=None, deadline=None, still_valid=None):
         started = monotonic()
+        if deadline is not None and (type(deadline) not in (int,float) or not isfinite(deadline)):
+            raise DualError('invalid_deadline')
+        def check():
+            if still_valid is not None and still_valid() is not True:
+                raise DualError('cancelled')
         profile = operation == 'profile_draft'
         keys = {'manager', 'profile'} if profile else {'campaign', 'attempt', 'contact', 'profile', 'plan', 'card'}
         if (operation not in TIMEOUT or type(scope) is not dict or set(scope) != keys
@@ -202,13 +248,14 @@ class Dual:
         campaign = scope.get('campaign', '')
         opts = self.options(operation, campaign)
         rev = opts['revision']
-        job = digest([self.owner, operation, scope, event, version])
-        deadline = started + opts['timeout']
+        job = self._identity(operation, scope, event, version, binding)
+        deadline = min(deadline if deadline is not None else float('inf'), started + opts['timeout'])
         alias = 'r' + uuid4().hex[:12]
         claimed, control, status = False, None, 'invalid_input'
         try:
             if not opts['enabled']:
                 raise DualError('access_closed')
+            check()
             status = 'export_denied'
             clean = dual_project(operation, payload, opts, self._config.get('vocabulary', ()))
             # The event, version and binding are local. Only the opaque request alias crosses the network.
@@ -217,6 +264,8 @@ class Dual:
                 db.execute('BEGIN IMMEDIATE')
                 if not self.current(operation, campaign, rev, db=db):
                     raise DualError('revoked')
+                self._expire(db)
+                check()
                 prior = db.execute('SELECT * FROM dual_jobs WHERE owner=? AND job=?', (self.owner, job)).fetchone()
                 if prior:
                     if prior['policy'] != rev or prior['digest'] != fingerprint:
@@ -224,17 +273,22 @@ class Dual:
                     if prior['state'] == 'done' and prior['expires'] >= time() and prior['result']:
                         self._audit(db, campaign, operation, rev, job, 'cached', started)
                         return json.loads(prior['result'])
-                    if prior['state'] == 'pending' and prior['deadline'] > time():
+                    if prior['state'] == 'pending':
                         raise DualError('pending')
-                    if prior['state'] not in ('pending', 'interrupted'):
-                        raise DualError('already_closed')
+                    if prior['state'] != 'interrupted' or operation != 'call_review':
+                        raise DualError('deadline' if prior['state'] == 'deadline' else 'already_closed')
+                    deadline = min(deadline, monotonic() + prior['deadline'] - time())
                     db.execute('DELETE FROM dual_jobs WHERE owner=? AND job=?', (self.owner, job))
                 now = time()
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise DualError('deadline')
+                address = scope if binding is None else dict(scope, binding=binding)
                 db.execute('INSERT INTO dual_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
-                           (self.owner, job, operation, campaign, rev, encode(scope), fingerprint, alias,
-                            'pending', now, now+opts['timeout'], now+opts['retention_hours']*3600))
+                           (self.owner, job, operation, campaign, rev, encode(address), fingerprint, alias,
+                            'pending', now, now+remaining, now+opts['retention_hours']*3600))
             claimed = True
-            if not self._key and self._broker is None:
+            if not self._key and self._broker is None and self._transport is None:
                 raise DualError('no_key')
             from .deepseek import CheckTransport, DeepSeekClient
 
@@ -243,6 +297,10 @@ class Dual:
                     db.execute('BEGIN IMMEDIATE')
                     if not self.current(operation, campaign, rev, db=db):
                         raise DualError('revoked')
+                    check()
+                    if not db.execute("SELECT 1 FROM dual_jobs WHERE owner=? AND job=? AND state='pending' AND request_alias=?",
+                                      (self.owner,job,alias)).fetchone():
+                        raise DualError('cancelled')
                     if db.execute('''SELECT count(*) FROM dual_audit WHERE owner=? AND purpose=?
                                      AND sent=1 AND stamp>?''', (self.owner, operation, time()-86400)).fetchone()[0] >= opts['limit']:
                         raise DualError('budget')
@@ -258,7 +316,11 @@ class Dual:
             try:
                 status = 'provider_failure'
                 envelope = dict(operation=operation, schema_version=_FORMAT, request_alias=alias, data=clean)
-                if self._broker is not None:
+                check()
+                if self._transport is not None:
+                    control.authorize()
+                    message = self._transport(envelope, instruction, control=control)
+                elif self._broker is not None:
                     from .dual_broker import exchange
                     message = exchange(self._broker, control, envelope)
                 else:
@@ -274,6 +336,7 @@ class Dual:
                 if not self.current(operation, campaign, rev, db=db):
                     raise DualError('revoked')
                 control.remaining()
+                check()
                 changed = db.execute("""UPDATE dual_jobs SET state='done',result=? WHERE owner=? AND job=?
                                      AND state='pending' AND request_alias=?""", (encode(result), self.owner, job, alias))
                 if not changed.rowcount:
