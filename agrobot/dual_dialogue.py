@@ -15,7 +15,7 @@ from uuid import uuid4
 from .collection import _ask
 from .dual import digest
 from .dual_quotes import (_AMOUNT, _BUSY, _COMMAND, _CORRECTION, _END, _FORBID, _HELLO,
-                          _NO, _UNCERTAIN, _YES, normalized, quoted_values, source, terms, words)
+                          _NO, _UNCERTAIN, _YES, normalized, quoted_values, source, terms, words, split_quantity)
 from .field_values import canonical, needs_spoken, render_readback
 from .schema import _valid_scalar, validate_card
 
@@ -30,8 +30,11 @@ _INSTRUCTION = (
     'или null для одиночного поля), source с quote, start, end — точная цитата из text, '
     'смещения в символах с нуля, конец не включён. Для факта нужны value и unit (или null), '
     'для вопроса reason (missing_required, ambiguous, unit, correction), question. '
-    'При reason=conditional и отсутствии срока предложи уточнить неизвестное поле '
-    'через add_question с reason=ambiguous и полной цитатой. Для приоритета вопроса разрешено '
+    'Элементы open c reason=conditional — активированные репликой условные вопросы. '
+    'Для каждого такого элемента, если ответ не указан однозначно, верни действие '
+    'add_question, field и item_alias в точности из него, reason=ambiguous, question и '
+    'source с цитатой всей реплики text от 0 до её длины. Даже если фактов нет, '
+    'верни эти уточнения. Не домысливай значения. Для приоритета вопроса разрешено '
     'поле priority — целое от 0 до 100. Не давай команды. Не считай «да» подтверждением. '
     'Не предлагай контакт или звонок.'
 )
@@ -371,6 +374,20 @@ class DualDialogue:
                 continue
             if not addressed and spec['type'] == 'number' and not spec.get('unit'):
                 continue
+            if split_quantity(spec,text):
+                # Defer the exact field only if its question or unit identifies it.
+                target=self._target(path,start_at,start_at+len(text),focus,mentions)
+                addr=path,target
+                unit=spec.get('unit')
+                units=[unit,*spec.get('unit_aliases',())]
+                identified=addressed or any(u and canonical(u) in canonical(text) for u in units)
+                if not identified and unit:
+                    fragments=re.split(r'(?<=\d)[.,;:!?…–—/-]+\s+',text)
+                    identified=any(tuple(quoted_values(spec,part)) for part in fragments[1:])
+                if identified and (addr in self.queue or addr in self.pending):
+                    self._withdraw(addr)
+                    self.recheck[addr]='split_quantity'
+                continue
             prior = self.pending.get(focus, {}).get('value', self._value(focus)) if addressed else None
             for start, end, value in quoted_values(spec, text, addressed=addressed, prior=prior,
                                                     correction=correction and addressed):
@@ -395,7 +412,8 @@ class DualDialogue:
                 if self._record(addr, *next(iter(spans.values()))):
                     recorded.append(addr)
             else:
-                self.recheck[addr] = 'ambiguous'
+                self.recheck[addr] = ('ambiguous_option' if self.specs[addr[0]]['type']=='enum'
+                                      else 'ambiguous')
         return recorded
 
     def _withdraw(self, addr):
@@ -468,7 +486,9 @@ class DualDialogue:
                 self._failed(addr, 'correction')
                 return
         if prior and before == self.version and focus and focus not in self.deferred:
-            reason = 'unit' if self.specs[focus[0]].get('unit') and _AMOUNT.search(text) else 'ambiguous'
+            reason = self.recheck.get(focus)
+            if reason not in ('split_quantity','ambiguous_option'):
+                reason = 'unit' if self.specs[focus[0]].get('unit') and _AMOUNT.search(text) else 'ambiguous'
             self._failed(focus, reason)
 
     @property
@@ -751,6 +771,13 @@ class DualDialogue:
             text = _ask(self.specs[addr[0]])
             if reason == 'unit':
                 text = 'Уточните, пожалуйста, значение вместе с единицей измерения?'
+            elif reason == 'split_quantity':
+                text = 'Повторите, пожалуйста, число целиком вместе с единицей измерения?'
+            elif reason == 'ambiguous_option':
+                label=self.specs[addr[0]].get('label','')
+                text = 'Уточните, пожалуйста, какой вариант верный?'
+                if label and not _COMMAND.search(label) and len(label)<80:
+                    text = f'{label.capitalize()}: уточните, пожалуйста, какой вариант верный?'
             return dict(path=addr[0], item_id=addr[1], text=text, fields=[], reason=reason)
         available = [q for addr, q in self.queue.items() if addr not in self.deferred]
         if not available:
@@ -820,11 +847,27 @@ class DualDialogue:
                 self.stopped = 'do_not_call'
             return True
 
-    def send_goodbye(self, response_id, generation):
+    def completed_survey(self, turn):
+        """Only a resolved final can close an individual questionnaire."""
+        with self.lock:
+            if (self.free or self.stopped or self.closed or not self.turns
+                    or self.turns[-1]['turn_id'] != turn or not self.plan['questions']
+                    or (self._selected and self._selected['reason'] != 'goodbye')
+                    or self.queue or self.pending or self.recheck
+                    or self.review or self.deferred or self._played):
+                return False
+            # A bare empty list, a diversion or an interrupted readback is not
+            # evidence. Require a value or its explicit verification in THIS final.
+            return any(row['status'] in ('accepted','confirmed') and
+                       (row.get('confirmation') or row['source'])['turn_id'] == turn
+                       for row in self.changes)
+
+    def send_goodbye(self, response_id, generation, *, completed_turn=None):
         """One neutral closing notification, no questions and no callback permission."""
         from .dual_free import GOODBYE
         with self.lock:
-            if (self.closed or self.stopped != 'busy' or self._selected
+            done = completed_turn is not None and self.completed_survey(completed_turn)
+            if (self.closed or (self.stopped != 'busy' and not done) or self._selected
                     or any(d.get('reason') == 'goodbye' for d in self.deliveries)
                     or type(response_id) is not str or not response_id.strip()
                     or type(generation) is not int or generation < 0):

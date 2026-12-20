@@ -56,11 +56,16 @@ def _digest(path):
 
 
 class _Piper:
-    def __init__(self, path, *, private=False):
+    def __init__(self, path, *, private=False, length_scale=None):
         from piper_tts import PiperVoice
+        if length_scale is not None and (type(length_scale) not in (int,float) or not .5 <= length_scale <= 2):
+            raise ValueError('invalid voice length scale')
+        self.length_scale = None if length_scale is None else float(length_scale)
         path = Path(path).resolve(strict=True)
         config = Path(str(path) + '.json')
         self.version = _digest(path) + ':' + _digest(config)
+        if self.length_scale is not None:
+            self.version += ':length=' + str(self.length_scale)
         self.path = path
         self.reserve_lock, self.reserve = Lock(), None
         if private:
@@ -75,9 +80,11 @@ class _Piper:
         return dict(available=True, model='Piper', version=self.version,
                     mode='whole_phrase', free_synthesis=True)
 
-    @staticmethod
-    def parameters():
-        return dict(noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.25)
+    def parameters(self):
+        opts = dict(noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.25)
+        if self.length_scale is not None:
+            opts['length_scale'] = self.length_scale
+        return opts
 
     def synthesize(self, text, stop):
         import numpy as np
@@ -118,9 +125,9 @@ class _Piper:
             yield decode_frame(raw[start:start + FRAME_BYTES].ljust(FRAME_BYTES, b'\0'), SLIN16)
 
 
-def piper_tts(path):
+def piper_tts(path, *, length_scale=None):
     """Each call loads its own model. Call twice only in an enabled run."""
-    return LocalTTS(_Piper(path))
+    return LocalTTS(_Piper(path, length_scale=length_scale))
 
 
 class WhisperPrefixes:

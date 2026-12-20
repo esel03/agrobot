@@ -65,3 +65,68 @@ class BusyClose(TestCase):
         self.assertFalse(self.line.closing('driver') or self.line.closing('stop'))
         self.assertEqual(self.d.stopped,'busy')
         self.assertFalse(self.d.changes or self.d.jobs or self.line.row)
+
+
+class CompletedSurvey(TestCase):
+    def setUp(self):
+        self.run_case = fixtures.LineFlowTests()
+        self.addCleanup(self.run_case.doCleanups)
+        self.run_case.setUp()
+
+    def ask(self,final):
+        self.run_case.turns(('15 000 рублей за тонну без НДС',final))
+        self.line = self.run_case.line
+        self.d = self.line.dialogue
+        self.closing = dict(self.line.address,kind='goodbye',turn_id='1',question_id=None,
+                            response_id=uuid4().hex,playback_epoch=1,references=[],text=GOODBYE)
+
+    def test_complete_requires_this_turn_and_full_delivery(self):
+        self.ask('Да, верно')
+        self.assertTrue(self.d.completed_survey('1'))
+        self.assertFalse(self.d.completed_survey('0'))
+        self.assertFalse(self.line.frame(dict(self.closing,turn_id='0')))
+        self.assertFalse(self.line.frame(dict(self.closing,text='Можно вам перезвонить?')))
+        self.assertFalse(self.line.update(dict(can_speak=False))['can_speak'])
+        self.assertTrue(self.line.update(dict(can_speak=True))['can_speak'])
+        self.assertTrue(self.line.frame(self.closing))
+        self.assertTrue(self.line.closing('1'))
+        token = self.closing['response_id']
+        for k in ('playback_started','playback_done'):
+            self.assertTrue(self.d.playback(k,token,token,generation=1))
+        self.assertFalse(self.line.frame(dict(self.closing,response_id=uuid4().hex)))
+        self.assertEqual(len([s for s in self.d.changes if s['status']=='confirmed']),2)
+        self.assertFalse(self.d.stopped)
+
+    def test_do_not_call_during_farewell(self):
+        self.ask('Да, верно')
+        self.assertTrue(self.line.frame(self.closing))
+        token = self.closing['response_id']
+        self.assertTrue(self.d.playback('playback_started',token,token,generation=1))
+        stop=dict(self.line.address, kind='final',turn_id='2',revision=0,playback_epoch=2,
+                  text='Больше нам не звоните.')
+        self.assertTrue(self.line.final(stop))
+        self.assertEqual(self.d.stopped,'do_not_call')
+        self.assertEqual(self.d.deliveries[-1]['kind'],'playback_aborted')
+        self.assertFalse(self.line.closing('2') or self.line.closing('1'))
+        self.assertEqual(self.run_case.db.execute(
+            "SELECT count(*) FROM refusal_events WHERE kind='ban_applied'").fetchone()[0],1)
+
+    def test_negation_or_unresolved_value_keeps_survey_open(self):
+        self.ask('Нет')
+        self.assertFalse(self.d.completed_survey('1'))
+        self.assertFalse(self.line.closing('1'))
+        self.assertFalse(self.line.frame(self.closing))
+
+    def test_short_yes_after_cut_does_not_close(self):
+        self.run_case.admit()
+        line=self.run_case.line
+        first=dict(line.address,kind='final',turn_id='0',revision=2,playback_epoch=1,
+                   text='15 000 рублей за тонну без НДС')
+        line.final(first)
+        q=line.row
+        self.assertTrue(line.frame(dict(q,response_id='r',playback_epoch=1)))
+        self.assertTrue(line.dialogue.playback('playback_started',q['question_id'],'r',generation=1))
+        line.dialogue.interrupt()
+        line.final(dict(first,turn_id='1',text='Да, верно',playback_epoch=2))
+        self.assertFalse(line.closing('1'))
+        self.assertFalse(any(c.get('confirmation') for c in line.dialogue.changes))

@@ -176,21 +176,33 @@ async def _render(access, pipe, speech, dialogue, flow, final, clock):
     permit = authorized['permit']
     delivery = asyncio.create_task(_receipts(flow, access.identity, pipe, speech, dialogue, permit, clock))
     play = asyncio.create_task(dialogue.play(permit))
+    tasks = [play, delivery]
+    retired = None
+    if speech.speed is not None and speech.speed.turn == final['turn_id']:
+        retired = speech.speed.retired
+        tasks.append(asyncio.create_task(retired.wait()))
     try:
         async with asyncio.timeout(access.policy.playback_timeout_ms / 1000):
-            done, _ = await asyncio.wait((delivery, play), return_when=asyncio.FIRST_COMPLETED)
-            if delivery in done:
-                delivery.result()
-            result = await play
-            if result.get('reason') == 'individual_reselect':
-                return True
-            _need(result.get('status') == 'synthesized')
-            await delivery
+            pending = set(tasks)
+            while play in pending or delivery in pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if retired is not None and retired.is_set():
+                    # Stop just this response. The next utterance stays on this
+                    # line, subject to the freshly selected mode and a real flush.
+                    _need(await pipe.wait_clear())
+                    return
+                if delivery in done:
+                    delivery.result()
+                if play in done:
+                    result = play.result()
+                    if result.get('reason') == 'individual_reselect':
+                        return True
+                    _need(result.get('status') == 'synthesized')
     finally:
-        for task in (play, delivery):
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(play, delivery, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _receive(access, pipe, speech, dialogue, flow, clock):
@@ -224,6 +236,9 @@ async def _receive(access, pipe, speech, dialogue, flow, clock):
                     raise VoiceReview('unreliable input')
                 if speech.speed is not None:
                     speech.speed.event(event)
+                if kind == 'speech_started':
+                    # A correction or refusal can interrupt a completed survey's farewell.
+                    closing = False
                 if kind == 'speech_started' and response is not None:
                     # VAD already invalidated the exact target in AudioPipeline.
                     # Stop any pending wait for its player receipt as well.
@@ -236,7 +251,8 @@ async def _receive(access, pipe, speech, dialogue, flow, clock):
                     continue
                 _need(response is None and speech.published(event))
                 flow.on_final(deepcopy(event))
-                if flow.individual is not None and flow.individual.dialogue.stopped:
+                if flow.individual is not None and (flow.individual.dialogue.stopped
+                                                   or flow.individual.closing(event['turn_id'])):
                     # RefusalStore already owns do_not_call and its cancellation.
                     if flow.individual.dialogue.stopped == 'do_not_call':
                         return

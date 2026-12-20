@@ -57,6 +57,9 @@ class InferencePool:
             return await asyncio.shield(job)
         except asyncio.CancelledError:
             cancelled.set()
+            # shield() keeps the live worker charged. Its caller is gone,
+            # so retrieve the stopped model's eventual exception on exit.
+            job.add_done_callback(lambda future: None if future.cancelled() else future.exception())
             raise
 
     async def close(self):

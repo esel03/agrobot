@@ -576,6 +576,18 @@ class SpeechSession:
         else:
             await self._boundary(now, out)
 
+    def retired_output(self):
+        """Follow a local media revocation before the next voiced input.
+
+        consume() may already have reserved an empty turn for the RX loop.
+        Never retag existing speech or accept an epoch supplied by a caller.
+        """
+        t = self._turn
+        if (t is not None and not t.speech and not t.failed and not self._ended
+                and t.revision < 0 and not t.incoming and t.pending is None
+                and t.turn_id not in self._finals and self._pipe.minimum_epoch > t.playback_epoch):
+            t.playback_epoch = t.capture_epoch = self._pipe.minimum_epoch
+
     async def consume(self, turn_id, playback_epoch):
         require_int(playback_epoch, 'playback_epoch', 0)
         if type(turn_id) is not str or not turn_id.strip():

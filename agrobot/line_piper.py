@@ -2,7 +2,7 @@
 from dataclasses import asdict
 from threading import BoundedSemaphore, Thread
 
-from .audio_frames import FRAME_BYTES, SLIN16, decode_frame, encode_frame
+from .audio_frames import FRAME_BYTES, SLIN16, encode_frame, pcm_frames
 from .dual import digest
 from .voice_experiment_models import _Piper
 
@@ -71,7 +71,7 @@ class PrivateVoice:
                     return
                 try:
                     if live.reserve is None and not live.lock.locked() and speed.enabled:
-                        voice = _Piper(live.path, private=True)
+                        voice = _Piper(live.path, private=True, length_scale=live.length_scale)
                         if (speed.enabled and speed.flags.get('revision') == revision
                                 and voice_key(voice) == self.voice_key):
                             live.reserve = voice
@@ -94,7 +94,7 @@ class PrivateVoice:
             return b''
         try:
             if live.reserve is None:
-                live.reserve = _Piper(live.path, private=True)
+                live.reserve = _Piper(live.path, private=True, length_scale=live.length_scale)
             reserve = live.reserve
             if (stop.is_set() or live.lock.locked() or reserve.voice is live.voice
                     or voice_key(reserve) != self.voice_key):
@@ -107,10 +107,3 @@ class PrivateVoice:
             return b''.join(chunks) if not stop.is_set() else b''
         finally:
             live.reserve_lock.release()
-
-
-def pcm_frames(data):
-    if type(data) is not bytes or not data or len(data) % FRAME_BYTES:
-        raise ValueError('invalid cached PCM')
-    for start in range(0, len(data), FRAME_BYTES):
-        yield decode_frame(data[start:start+FRAME_BYTES], SLIN16)

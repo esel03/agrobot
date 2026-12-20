@@ -96,3 +96,34 @@ class EngineVoice(TestCase):
         d.version += 1
         self.assertFalse(s.authorize(turn,'disallowed',1,choice=choice))
         self.assertFalse(s.counts['first_sent'])
+
+    def test_explicit_tempo_isolated_in_private_renderer(self):
+        for invalid in (False,0,2.1,float('nan')):
+            with self.assertRaises(ValueError):
+                piper_tts(os.environ['DUAL_VOICE'],length_scale=invalid)
+        source = 'Я записал, спасибо.'
+        slow = piper_tts(os.environ['DUAL_VOICE'],length_scale=1.27)
+        private = PrivateVoice(slow)
+        self.assertNotEqual(self.voice.capabilities()['version'],slow.capabilities()['version'])
+        self.assertNotEqual(self.synth.voice_key,private.voice_key)
+        data = private(source,Event())
+        self.assertTrue(data)
+        self.assertEqual(len(list(pcm_frames(data))), len(list(slow.backend.synthesize(source,Event()))))
+        self.assertGreater(len(data),len(self.synth(source,Event())))
+
+    def test_stale_pcm_never_unbound_to_regular_text(self):
+        from agrobot.local_dialogue import DialogueSession, _Response
+        from time import monotonic_ns
+        # The entry is real private PCM. An expired or foreign lease must
+        # never be converted into a text-only request to the ordinary voice.
+        import dataclasses
+        text = 'Когда сможете проверить остатки?'
+        audio = self.synth(text,Event())
+        entry = cache.Choice(uuid4().hex,'semantic_audio',text,audio,
+                             monotonic_ns()-1,self.synth.voice_key,lambda:True)
+        response = _Response({}, {}, {}, permit={'text':text},choice=entry)
+        self.assertIsNone(DialogueSession._voice_source(None,response))
+        self.assertIs(response.choice,entry)
+        response.choice=dataclasses.replace(entry,expires=monotonic_ns()+10**9,valid=lambda:False)
+        self.assertIsNone(DialogueSession._voice_source(None,response))
+        self.assertIsNotNone(response.choice)

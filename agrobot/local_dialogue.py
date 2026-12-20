@@ -733,9 +733,9 @@ class DialogueSession:
                 or not all(_same(state[k], v) for k, v in inputs.items()) or type(context) is not str
                 or not all(type(v) is list for v in (clarifications, references, resolved))):
             return _reject('stale_final')
-        if self._individual is not None and self._individual.dialogue.stopped:
-            # Busy is a terminal local decision. Only the same technical closing
-            # as Studio may pass through the normal delivery and barge-in gates.
+        if self._individual is not None and (self._individual.dialogue.stopped or self._individual.closing(turn)):
+            # Availability and completed questionnaires only allow a technical closing
+            # through the normal delivery and barge-in gates.
             from .dual_free import GOODBYE
             if (not self._individual.closing(turn) or self._active or self._sent or turn in self._seen
                     or not self._pipe.bind_dialogue_epoch(self, state['playback_epoch'])):
@@ -903,17 +903,19 @@ class DialogueSession:
         return dict(status='authorized', reason=None, permit=deepcopy(work.permit))
 
     def _voice_source(self, work):
-        """Called on the owning loop only after the normal audio commit."""
+        """Check the selected text and PCM together before committing the renderer."""
         choice = work.choice
-        if choice and choice.audio:
-            from .line_piper import pcm_frames
-            from .audio_frames import FRAME_BYTES
+        if choice:
+            from .audio_frames import FRAME_BYTES, pcm_frames
             from time import monotonic_ns
-            if (choice.text == work.permit['text'] and not len(choice.audio) % FRAME_BYTES
-                    and self._line_speed.synth and self._line_speed.synth.voice_key == choice.voice
-                    and choice.expires > monotonic_ns() and choice.valid()):
+            if (choice.text != work.permit['text'] or choice.expires <= monotonic_ns()
+                    or not choice.valid()):
+                return None
+            if choice.audio:
+                if (len(choice.audio) % FRAME_BYTES or not self._line_speed.synth
+                        or self._line_speed.synth.voice_key != choice.voice):
+                    return None
                 return self._tts.stream_frames, pcm_frames(choice.audio)
-            work.choice = None
         return self._tts.stream, work.permit['text']
 
     async def play(self, permit):
@@ -936,6 +938,11 @@ class DialogueSession:
         self._record(work, 'voice', tts=cap)
         if not cap['available']:
             return await self._abort(work, cap['reason'])
+        source_pair = self._voice_source(work)
+        if source_pair is None:
+            # Do not silently relabel stale prepared text as a regular reply.
+            self._retry_turn = work.address['turn_id']
+            return await self._abort(work, 'individual_reselect')
         def begin():
             return self._pipe.commit(work.address['turn_id'], *work.key, mode=cap['mode'],
                                      allowed=lambda: self._allowed(work),
@@ -974,7 +981,7 @@ class DialogueSession:
             if not work.interruption:
                 frames.put_nowait(_END)
 
-        stream, source = self._voice_source(work)
+        stream, source = source_pair
         producer = asyncio.create_task(self._run(
             work, 'tts', stream, source, work.stop, deliver, work.acknowledged))
         producer.add_done_callback(finished)

@@ -52,7 +52,7 @@ class Engine:
         self.loop = asyncio.get_running_loop()
         self.speech, self.dialogue = speech, dialogue
         self.flow, self.who = flow, who
-        self.turn = None
+        self.turn = self.retired = None
         self.synth = PrivateVoice(dialogue._tts) if caps['piper'] else None
         identity = dict(owner=who.owner_id, contact=who.contact_id, attempt=who.attempt_id,
                         session=who.session_id, line=who.line_id)
@@ -67,8 +67,17 @@ class Engine:
             self.loop.call_soon_threadsafe(self._retire, work)
 
     def _retire(self, work):
-        if work is self.dialogue._active or work is self.dialogue._sent:
-            self.speech._pipe.interrupt(work.target, speech_started_ms=None, reason='speed_revoked')
+        if (self.retired is not None and work.final['turn_id'] == self.turn
+                and (work is self.dialogue._active or work is self.dialogue._sent)
+                and self.speech._pipe.interrupt(work.target, speech_started_ms=None, reason='speed_revoked')):
+            if self.flow.individual is not None:
+                self.flow.individual.dialogue.interrupt()
+            self.speech.retired_output()
+            self.retired.set()
+
+    def revoked(self, turn):
+        with self.speed.lock:
+            return self.turn == turn and (not self.speed.enabled or self.speed._turn != turn)
 
     def _args(self):
         mapped = self.flow.individual
@@ -112,6 +121,7 @@ class Engine:
         turn, kind = event.get('turn_id'), event['kind']
         if kind == 'speech_started':
             self.turn = turn if self.speed.begin(turn) else None
+            self.retired = asyncio.Event() if self.turn is not None else None
         elif turn is not None and turn == self.turn:
             if kind == 'partial':
                 build = None
@@ -166,6 +176,9 @@ class Engine:
             work.token = self.speed.authorize(work.final['turn_id'], *work.key,
                         current=lambda: self.current(work) and self.quiet(), choice=work.choice)
             if not work.token:
+                if self.revoked(work.final['turn_id']):
+                    self._retire(work)
+                    return False
                 work.reselect = work.choice is not None and self.speed.enabled
                 return False
         # The callback obtains a single coroutine for this immutable frame only.
@@ -179,6 +192,9 @@ class Engine:
         if not self.speed.frame(work.token, submit,
                                 current=lambda: self.current(work) and (not first or self.quiet()),
                                 deferred=True):
+            if self.revoked(work.final['turn_id']):
+                self._retire(work)
+                return False
             work.reselect = first and work.choice is not None and self.speed.enabled
             return False
         try:

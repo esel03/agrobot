@@ -94,9 +94,18 @@ def terms(text, choices):
                 yield m.start(), m.end(), term
 
 
+# Two adjacent numeric fragments separated only by punctuation and a pause
+# cannot be resolved by attaching the spoken unit to the last fragment.
+_BROKEN_NUMBER = re.compile(r'(?<=\d)(?:\s*[.,;:!?…–—/-]+\s+|\s+[.,;:!?…–—/-]+\s*)(?=\d)')
+
+
+def split_quantity(spec,text):
+    return spec.get('type')=='number' and bool(_BROKEN_NUMBER.search(text))
+
+
 def quoted_values(spec, text, *, addressed=False, prior=None, correction=False):
     """Yield only unambiguous spans. No offset adjustment on a shortened quote."""
-    if _UNCERTAIN.search(text) or _COMMAND.search(text):
+    if _UNCERTAIN.search(text) or _COMMAND.search(text) or split_quantity(spec,text):
         return
     kind = spec['type']
     if kind == 'number':

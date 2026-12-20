@@ -104,3 +104,50 @@ class MapAudio(TestCase):
         self.assertIsNone(cache.limits({'ttl_ms':0}))
         self.assertIsNone(cache.limits({'restarts':False}))
         self.assertIsNone(cache.limits({'process_bytes':10**10}))
+
+    def test_limit_with_real_voice_and_retry(self):
+        # 32 bytes cannot possibly contain one complete spoken question.
+        s=self.speed
+        s.budget=cache.limits(dict(clip_bytes=32))
+        self.assertTrue(cache.prime(s,self.dialogue,self.synth))
+        self.assertTrue(cache._PIPER.acquire(timeout=8))
+        try:
+            self.assertTrue(s.counts['miss'])
+            self.assertTrue(all(not v.audio for v in s.map.values()))
+            self.assertEqual(cache._BYTES,0)
+        finally:
+            cache._PIPER.release()
+        self.assertIsNone(self.answer('Здравствуйте'))
+        self.assertIsNotNone(self.dialogue.selected)
+        self.assertFalse(s.counts['first_sent'])
+
+    def test_reservation_survives_transfer_and_stale_audio_never_starts(self):
+        import gc
+        s,d=self.speed,self.dialogue
+        self.assertIsNone(self.answer('Сейчас 15000 рублей за тонну'))
+        self.ready()
+        receive(d)
+        choice=self.answer('Да, верно')
+        self.assertIsNotNone(choice)
+        self.assertGreaterEqual(cache._BYTES,len(choice.audio))
+        # Change only a real pronunciation setting after selection but before the first frame.
+        self.synth.profile['pace']='быстрее'
+        self.assertFalse(s.authorize(s._turn,'candidate',1,choice=choice))
+        self.assertTrue(s.retry_regular(s._turn))
+        self.assertIsNone(s.selected)
+        self.assertFalse(s.counts['first_sent'])
+        del choice
+        gc.collect()
+        self.assertEqual(cache._BYTES,0)
+        self.assertIsNotNone(s.authorize(s._turn,'ordinary',2))
+        self.assertFalse(s.retry_regular(s._turn))
+
+    def test_full_buffer_discarded_after_plan_or_policy_change(self):
+        self.ready()
+        self.dialogue.plan['revision']+=1
+        self.assertIsNone(self.answer('Здравствуйте'))
+        self.assertFalse(self.speed.counts['first_sent'])
+        configure(self.ctrl,self.cid,'studio',mode='off')
+        self.assertFalse(self.speed.enabled)
+        self.assertFalse(self.speed.map)
+        self.assertEqual(cache._BYTES,0)

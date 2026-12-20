@@ -49,3 +49,10 @@ def encode_frame(samples: tuple[int, ...], fmt: AudioFormat) -> bytes:
         if type(sample) is not int or not -32768 <= sample <= 32767:
             raise AudioFrameError('Each sample must be a signed 16-bit integer')
     return _FRAME.pack(*samples)
+
+
+def pcm_frames(data):
+    if type(data) is not bytes or not data or len(data) % FRAME_BYTES:
+        raise ValueError('invalid cached PCM')
+    for start in range(0, len(data), FRAME_BYTES):
+        yield decode_frame(data[start:start+FRAME_BYTES], SLIN16)

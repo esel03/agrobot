@@ -107,15 +107,17 @@ class LineQuestions:
         return dict(reply, kind='question', references=[])
 
     def closing(self, turn):
-        return bool(turn and turn == self._busy_turn and self.dialogue.stopped == 'busy'
-                    and not self._closed and self.event and self.event['turn_id'] == turn)
+        return bool(turn and not self._closed and self.event and self.event['turn_id'] == turn
+                    and ((turn == self._busy_turn and self.dialogue.stopped == 'busy')
+                         or self.dialogue.completed_survey(turn)))
 
     def frame(self, permit, *, checked=False):
         if permit.get('kind') == 'goodbye':
             from .dual_free import GOODBYE
             return (self.closing(permit.get('turn_id')) and permit.get('text') == GOODBYE
                     and permit.get('question_id') is None and permit.get('references') == []
-                    and self.dialogue.send_goodbye(permit['response_id'], permit['playback_epoch']))
+                    and self.dialogue.send_goodbye(permit['response_id'], permit['playback_epoch'],
+                                                   completed_turn=permit.get('turn_id')))
         if self.dialogue.stopped:
             return False
         if self.dialogue.free:

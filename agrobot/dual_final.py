@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .dual import DualError, digest, encode
-from .dual_quotes import normalized, source, words, _COMMAND, _CORRECTION, _YES, _UNCERTAIN
+from .dual_quotes import normalized, split_quantity, source, words, _COMMAND, _CORRECTION, _YES, _UNCERTAIN
 from .field_values import needs_spoken
 from .schema import validate_card, _valid_scalar
 from .storage import begin_write
@@ -133,7 +133,7 @@ def verify(snapshot):
                     or not _valid_scalar(spec, c['value'])):
                 continue
             t = _quote(turns, c['source'])
-            if _UNCERTAIN.search(t['text']):
+            if _UNCERTAIN.search(t['text']) or split_quantity(spec,t['text']):
                 continue
             previous = prior.get(addr, c.get('previous'))
             correction = bool(_CORRECTION.search(t['text']))
@@ -273,6 +273,9 @@ def _decisions(result, ids, fragments, snapshot):
                 or _get(snapshot['card'], path, item) is not None):
             continue
         spec = dict(_specs(snapshot['schema']))[path]
+        if split_quantity(spec,turn['text']):
+            note['verdict']='ambiguous'
+            continue
         value = normalized(spec, quote)
         if (not _same(candidate['value'], value) or not _valid_scalar(spec, value)
                 or candidate.get('unit') != spec.get('unit')):
