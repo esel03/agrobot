@@ -382,6 +382,10 @@ class LocalStudio:
             raise ValueError('asr_workers: допустимы один или два распознавателя')
         self._workers = asr_workers if whisper_path is not None else 0
         self._recognition = WorkerQueue(maxsize=asr_workers)
+        self._prefix_path = None
+        self._prefix = None
+        self._prefix_lock = Lock()
+        self._foreground = 0
         self._llm = None
         self._voices = {}
         if qwen_path is not None:
@@ -393,6 +397,7 @@ class LocalStudio:
             path = Path(whisper_path).resolve(strict=True)
             if not all((path / name).is_file() for name in ('model.bin', 'config.json', 'tokenizer.json')):
                 raise StudioUnavailable
+            self._prefix_path = path
             for index in range(asr_workers):
                 worker = WhisperModel(str(path), device='cuda', device_index=0, compute_type='float16',
                                       local_files_only=True)
@@ -422,6 +427,42 @@ class LocalStudio:
     def capabilities(self):
         return dict(llm=self._llm is not None, asr=bool(self._workers), asr_workers=self._workers, tts=bool(self._voices),
                     voices=list(self._voices), operations=False, dial=False)
+
+    def speed_capabilities(self):
+        return dict(partial=bool(self._workers and (self._prefix is not None or self._prefix_path)),
+                    qwen=self._llm is not None, piper=bool(self._voices))
+
+    def enable_prefix(self, worker):
+        # Shared GPU weights require a separate native CTranslate2 worker.
+        with self._recognition.mutex:
+            shared = any(w is worker for i,w in self._recognition.queue)
+        if shared and getattr(worker.model,'num_workers',0)<2:
+            raise ValueError('Нужен независимый исполнитель для промежуточного распознавания')
+        self._prefix = worker
+
+    def recognize_prefix(self, view, wav):
+        # Never borrow a foreground slot. The default spare uses CPU and is lazy.
+        if not self._prefix_lock.acquire(blocking=False):
+            return None
+        try:
+            if self._foreground:
+                return None
+            if self._prefix is None:
+                if not self._prefix_path:
+                    return None
+                from faster_whisper import WhisperModel
+                self._prefix = WhisperModel(str(self._prefix_path),device='cpu',cpu_threads=3,
+                                            compute_type='int8',local_files_only=True)
+            with _voice_input(base64.b64encode(wav).decode('ascii')) as source:
+                segments, _ = self._prefix.transcribe(source,language='ru',temperature=0.,
+                    without_timestamps=True,condition_on_previous_text=False,beam_size=1,
+                    initial_prompt='Разговор на русском языке.',hotwords=_recognition_context(view))
+                kept = [s for s in segments if s.no_speech_prob < .5 and s.avg_logprob > -1]
+                raw = ' '.join(s.text.strip() for s in kept).strip()
+                confident = bool(kept) and all(s.no_speech_prob < .15 and s.avg_logprob > -.55 for s in kept)
+                return raw,confident
+        finally:
+            self._prefix_lock.release()
 
     def _discard_answers(self, service, cid, request_id, studio_session):
         self.prices.cancel(service, cid, request_id, studio_session)
@@ -549,7 +590,14 @@ class LocalStudio:
                     # Исходная расшифровка остаётся дословным результатом движка.
                     names = (aliases.split()[0] for aliases in _CROPS.values())
                     prompt += ' Сельскохозяйственные культуры — ' + ', '.join(names) + '.'
-                index, worker = self._recognition.get(timeout=30)
+                with self._state:
+                    self._foreground += 1
+                try:
+                    index, worker = self._recognition.get(timeout=30)
+                except BaseException:
+                    with self._state:
+                        self._foreground -= 1
+                    raise
                 try:
                     start = time.monotonic_ns()
                     segments, info = worker.transcribe(source, language='ru', beam_size=10, patience=1.5,
@@ -560,6 +608,8 @@ class LocalStudio:
                     end = time.monotonic_ns()
                 finally:
                     self._recognition.put((index, worker))
+                    with self._state:
+                        self._foreground -= 1
         except Exception as exc:
             raise StudioUnavailable from exc
         text = ' '.join(lines).strip()

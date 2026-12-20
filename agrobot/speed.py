@@ -1,0 +1,228 @@
+"""Арбитр одной голосовой сессии. Не владеет очередью, БД контактов или транспортом."""
+from collections import Counter, deque
+from threading import RLock
+from time import monotonic_ns
+from uuid import uuid4
+
+from .dual import digest
+from .speed_settings import read_settings, watch
+
+
+def _safe_key(value):
+    return type(value) in (str,int) and bool(str(value).strip()) and len(str(value))<=192
+
+
+class Speed:
+    """One generation may emit frames, and only the owner may bind its delivery receipt."""
+    def __init__(self, dual, campaign, channel, identity, capabilities, *, mark=None, reset=None, limits=None):
+        self.lock = RLock()
+        self._mark, self._reset = mark, reset
+        self._closed = False
+        self._dual, self._campaign, self._channel = dual, campaign, channel
+        self._identity = digest([campaign,channel,identity])
+        self._caps = dict(capabilities)
+        self._limits = dict(limits or {})
+        self._turn = self._last = self._final = self._stable = self._permit = None
+        self._finished = set()
+        self._rev = self._chunk = -1
+        self._answers = set()
+        self._tries = 0
+        self.counts = Counter()
+        self.events = deque(maxlen=256)
+        self.flags = dict(enabled=False,mode='off')
+        self._unsubscribe = None
+        valid = (dual and identity.get('owner') == dual.owner and _safe_key(campaign)
+                 and channel in ('studio','browser','engine')
+                 and all(_safe_key(identity.get(k)) for k in ('owner','contact','attempt','line','session')))
+        if valid:
+            self._unsubscribe = watch(dual, campaign, channel, self._changed)
+            self._refresh()
+
+    def _refresh(self):
+        try:
+            self.flags = read_settings(self._dual,self._campaign,self._channel,self._caps)
+        except Exception:
+            self.flags = dict(mode='off',enabled=False,reasons=['settings_unavailable'])
+
+    def _changed(self):
+        with self.lock:
+            if not self._closed:
+                self.invalidate('policy')
+                self._refresh()
+
+    @property
+    def enabled(self):
+        return not self._closed and self.flags.get('enabled') is True
+
+    @property
+    def mode(self):
+        return self.flags.get('mode','off') if self.enabled else 'off'
+
+    def note(self, event, **meta):
+        with self.lock:
+            data = dict(event=event,t_ns=monotonic_ns(),turn=self._turn)
+            data.update(meta)
+            self.counts[event] += 1
+            # IDs used by the line can contain arbitrary input. Only ephemeral ordinals enter diagnostics.
+            self.events.append({k:v for k,v in data.items() if k not in ('turn','response_id')})
+            if self._mark:
+                try:
+                    self._mark(**data)
+                except Exception:
+                    self.counts['observer_failed'] += 1
+
+    def begin(self,turn):
+        with self.lock:
+            if (not self.enabled or not _safe_key(turn) or turn in self._finished
+                    or self._turn == turn or len(self._finished)>=2048):
+                return False
+            self.invalidate('new_speech')
+            self._turn = turn
+            self._tries = 0
+            self._rev = self._chunk = -1
+            return True
+
+    def _signature(self, context):
+        return digest([self._identity,self.flags.get('revision'),context])
+
+    def _drop(self, reason):
+        if self._stable is not None:
+            self.note('candidate_discarded',candidate=self._stable['id'],reason=reason)
+            self._stable = None
+
+    def partial(self,turn,rev,chunk,text,context,build=None,synth=None):
+        with self.lock:
+            if (not self.enabled or not self.flags.get('partial') or turn != self._turn
+                    or turn is None or self._final is not None or type(rev) is not int
+                    or type(chunk) is not int or rev<=self._rev or chunk<=self._chunk):
+                return False
+            self._rev, self._chunk = rev,chunk
+            self.note('partial',revision=rev,chunk=chunk)
+            if type(text) is not str or not text.strip() or len(text)>2048:
+                self._drop('unreadable')
+                self._last = None
+                return False
+            pair = digest(text),self._signature(context)
+            if pair != self._last:
+                self._drop('changed')
+                self._last = pair
+                return False
+            if self._stable is not None:
+                self._stable['latest'] = rev
+                return False
+            self._stable = dict(id=uuid4().hex,pair=pair,origin=rev,latest=rev)
+            self.note('stable',candidate=self._stable['id'],revision=rev)
+            return True
+
+    def final(self,turn,rev,text,context):
+        with self.lock:
+            if (not self.enabled or turn is None or self._turn!=turn or self._final is not None
+                    or type(rev) is not int or rev<=self._rev or type(text) is not str):
+                return False
+            self.note('final',revision=rev)
+            pair = digest(text),self._signature(context)
+            if self._stable and (self._stable['pair']!=pair or self._stable['latest']!=self._rev):
+                self._drop('final_changed')
+            self._final = (rev,pair)
+            return True
+
+    def _release(self, reason, *, reset=True):
+        prior,self._permit = self._permit,None
+        if prior:
+            self.note('revoke',reason=reason,**prior['tags'])
+            if reset and self._reset:
+                try:
+                    self._reset()
+                except Exception:
+                    self.counts['reset_failed'] += 1
+
+    def invalidate(self,reason='interrupt'):
+        with self.lock:
+            self._release(reason)
+            self._drop(reason)
+            if self._turn is not None:
+                self._finished.add(self._turn)
+            self._turn = self._last = self._final = None
+
+    def authorize(self,turn,response_id,generation,*,current=lambda:True,choice=None):
+        with self.lock:
+            if (not self.enabled or self._turn != turn or self._final is None
+                    or type(generation) is not int or generation<0 or not _safe_key(response_id)
+                    or response_id in self._answers or self._permit or self._tries>=2):
+                return None
+            self._tries += 1
+            if current() is not True or self._turn != turn:
+                return None
+            if choice is not None:
+                return None
+            token = uuid4().hex
+            tags = dict(candidate=uuid4().hex, response_id=response_id, generation=generation,source='regular')
+            self._answers.add(response_id)
+            self._permit = dict(token=token,tags=tags,first=False,started=False,
+                                expires=monotonic_ns()+30_000_000_000)
+            self.note('authorized',**tags)
+            return token
+
+    def frame(self,token,send,*,current=lambda:True,deferred=False):
+        # The same lock linearizes cancellation, the last local check and a bounded frame write.
+        with self.lock:
+            p = self._permit
+            if not p or token!=p['token'] or self._closed:
+                return False
+            if monotonic_ns()>p['expires'] or current() is not True or p is not self._permit:
+                if p is self._permit:
+                    if p['first']:
+                        self.invalidate('interrupted')
+                    else:
+                        self._release('stale')
+                return False
+            try:
+                send()
+            except BaseException:
+                self.invalidate('send_failed')
+                raise
+            if not p['first']:
+                p['first'] = True
+                if not deferred:
+                    self.sent(token)
+            return True
+
+    def sent(self,token):
+        with self.lock:
+            p=self._permit
+            if not p or token!=p['token'] or not p['first'] or p.get('sent'):
+                return False
+            p['sent']=True
+            self.note('first_sent',**p['tags'])
+            return True
+
+    def receipt(self,token,kind):
+        with self.lock:
+            p = self._permit
+            if not p or p['token']!=token or monotonic_ns()>p['expires'] or self._closed:
+                return False
+            if kind=='playback_aborted':
+                self.invalidate('aborted')
+                return True
+            if not p.get('sent'):
+                return False
+            if kind=='playback_started' and not p['started']:
+                p['started']=True
+            elif kind=='playback_done' and p['started']:
+                self._permit = None
+                self._tries = 2
+                self._finished.add(self._turn)
+            else:
+                return False
+            self.note(kind,**p['tags'])
+            return True
+
+    def close(self):
+        with self.lock:
+            if self._closed:
+                return
+            self._closed=True
+            self.invalidate('close')
+            unsubscribe,self._unsubscribe=self._unsubscribe,None
+        if unsubscribe:
+            unsubscribe()

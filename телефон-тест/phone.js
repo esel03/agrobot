@@ -126,6 +126,12 @@ $('#ringer').onclick = () => {
 // The worklet clocks every line at 20 ms, even if permission was denied.
 // A generation number prevents old mic packets reaching the newly selected call.
 function transmit({ data }) {
+  if (data.empty) {
+    if (connected(foreground) && data.epoch === epoch && Number.isInteger(data.resetId) &&
+        foreground.socket.readyState === WebSocket.OPEN)
+      foreground.socket.send(JSON.stringify({op:'player_empty',call_id:foreground.id,reset_id:data.resetId}));
+    return;
+  }
   if (data.marker) {
     if (connected(foreground) && data.epoch === epoch && foreground.socket.readyState === WebSocket.OPEN) {
       foreground.socket.send(JSON.stringify({ op: 'played', call_id: foreground.id, marker: data.marker }));
@@ -310,6 +316,11 @@ function fail(line, reason) {
   layout();
 }
 function update(line, data) {
+  if (data.state === 'reset_audio') {
+    if (connected(line) && line.id === data.call_id && line === foreground)
+      audio.port.postMessage({reset:true, epoch:++epoch, resetId:data.reset_id});
+    return;
+  }
   if (data.state === 'playback') {
     if (connected(line) && line.id === data.call_id && line === foreground) {
       audio.port.postMessage({ epoch, marker: data.marker });

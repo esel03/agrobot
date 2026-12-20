@@ -13,6 +13,8 @@ class HandsetAudio extends AudioWorkletProcessor {
       } else if (data.reset) {
         this.epoch = data.epoch;
         this.reset(data.keepPlayback);
+        if (!data.keepPlayback && !this.size && !this.playing && !this.proof)
+          this.port.postMessage({ empty: true, epoch: this.epoch, resetId: data.resetId });
       } else if (data.epoch === this.epoch && data.marker) {
         const { id, kind, generation } = data.marker;
         if (kind === 'start') this.proof = { id, generation, count: this.size, started: false };

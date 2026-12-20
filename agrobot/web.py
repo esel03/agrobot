@@ -207,7 +207,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
                 raise PermissionError
             return Response(FONTS[name], media_type='font/woff2')
         if name not in ('app.js', 'style.css', 'dual_profile.js', 'dual_profile.css',
-                        'dual_settings.js', 'dual_settings.css'):
+                        'dual_settings.js', 'dual_settings.css', 'speed_settings.js', 'speed_settings.css'):
             raise PermissionError
         return FileResponse(_STATIC / name)
 
@@ -433,4 +433,9 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     install_profile(app, service, studio, dual)
     from .dual_web import install_dual
     install_dual(app, service, dual)
+    from .speed_settings import install_speed
+    app.state.speed_capabilities = {
+        'studio': studio.speed_capabilities, 'browser': studio.speed_capabilities,
+        'engine': getattr(executor, 'speed_capabilities', {})}
+    install_speed(app, service, studio, dual)
     return app

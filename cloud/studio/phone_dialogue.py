@@ -229,7 +229,10 @@ class PhoneDialogue:
         self._channel = channel
         self._individual_free = False
         if dual_example is not None:
-            if dual_example not in ('repeat', 'vat', 'empty') or check_stock or source_id is not None:
+            # The HTTP boundary permits only named examples. A trusted host can supply a
+            # synthetic card, which still passes the published map and schema checks.
+            if (not (type(dual_example) is dict or dual_example in ('repeat', 'vat', 'empty'))
+                    or check_stock or source_id is not None):
                 raise ValueError('Выберите один режим телефонной беседы')
             from agrobot.dual_dialogue import DualDialogue
             from agrobot.dual_plan import training_map
@@ -249,12 +252,50 @@ class PhoneDialogue:
         self._rid = self._rental = self._card = None
         self._history = []
         self._retries = 0
+        self._speed_choice = None
+        self._guard_turn = self._guard_token = None
+        self._flush_id = 0
+        self._stream_turn = None
+        self._stream_rev = 0
+        from agrobot.speed import Speed
+        observer = getattr(studio,'speed_observer',None)
+        self.speed = Speed(getattr(service,'dual',None),cid,channel,
+            dict(owner=service.owner,contact='training',session=self.session,
+                 attempt=self.session,line=self.session),studio.speed_capabilities(),
+            mark=observer(self.session,channel) if observer else getattr(studio,'speed_mark',None),
+            reset=self._reset_playback)
         self.last_kind, self.last_count = 'ready', 0
         self._approval = None
         if source_id is not None:
             preview = studio.prices.preview(service, cid, config_version, source_id, self.session)
             grant = studio.prices.confirm(service, cid, preview['token'], True, self.session)
             self._approval = grant['price_approval']
+
+    def _reset_playback(self):
+        self._flush_id += 1
+        self._guard_token = None
+        if self._playback:
+            self._playback.valid = False
+
+    def speed_context(self):
+        from agrobot.dual import digest
+        d = self.individual
+        return dict(publication=digest(self.view), history=digest(self._history),
+                    plan=d.scope['plan'] if d else None,
+                    queue=d.queue_version if d else None, card=digest(d.card) if d else None,
+                    voice=self.studio._voices[self.view['profile']['voice']][2])
+
+    def prefix(self,turn,number,wav):
+        if self._closed.is_set() or self._stream_turn != turn:
+            return
+        try:
+            result = self.studio.recognize_prefix(self.view,wav)
+            if result is None or self._stream_turn != turn or self._closed.is_set():
+                return
+            text,confidence = result
+            self.speed.partial(turn,number,number,text,self.speed_context())
+        except Exception:
+            self.speed.note('miss',reason='prefix_unavailable')
 
     def _current(self):
         if self._closed.is_set():
@@ -897,7 +938,10 @@ class PhoneDialogue:
 
     def reviewed_turn(self, text):
         self._outgoing = self._playback = None
-        self.individual.final(text)
+        if self._guard_turn is not None:
+            self.individual.final(text,turn_id=str(self._guard_turn),revision=self._stream_rev)
+        else:
+            self.individual.final(text)
         if self.individual.stopped:
             return self.goodbye(), True
         if self._individual_free:
@@ -922,19 +966,39 @@ class PhoneDialogue:
             question, self._outgoing = self._outgoing, None
             self._playback = PlaybackProof(self.individual, question, pcm, generation=generation)
 
-    def respond(self, wav: bytes) -> tuple[bytes, bool]:
+    def respond(self, wav: bytes, *, stream_turn=None, stream_rev=0) -> tuple[bytes, bool]:
         with self._turn:
             was_cut = self._begin_turn()
+            self._guard_turn,self._guard_token,self._speed_choice = stream_turn,None,None
+            self._stream_rev = stream_rev
+            if stream_turn is not None or self.speed._mark:
+                self.speed.note('asr_start',turn=stream_turn or self._stream_turn)
             self._current()
             try:
                 heard = self.studio.transcribe(self.service, self.cid, base64.b64encode(wav).decode('ascii'))
             except Conflict:
                 raise
             except (ValueError, StudioUnavailable):
+                if stream_turn is not None:
+                    # No fabricated subscriber final or acceptance on failed ASR.
+                    self.speed.invalidate('no_recognition')
+                    self._guard_turn = None
                 return self._retry('Не расслышал вас. Повторите, пожалуйста.')
             # Use literal recognition. An automatic spelling change in the web
             # studio is only a suggestion until the owner has reviewed it.
             text = heard['raw_text'].strip()
+            if stream_turn is None and self.speed._mark:
+                self.speed.note('final',turn=self._stream_turn)
+            if stream_turn is not None:
+                with self.speed.lock:
+                    accepted = self.speed.final(stream_turn,stream_rev,text,self.speed_context())
+                    if accepted:
+                        self._accepted_turn = stream_turn
+                if not accepted:
+                    if not self.speed.enabled and self._stream_turn == stream_turn:
+                        self._guard_turn = None
+                    else:
+                        raise Conflict('Ход уже закрыт')
             if not _PRIVATE.search(text):
                 self._last_input = text[:240]
             self._current()
@@ -1026,6 +1090,7 @@ class PhoneDialogue:
 
     def close(self):
         self._closed.set()
+        self.speed.close()
         if self._rid:
             with suppress(ValueError, PermissionError):
                 self.studio.cancel(self.service, self.cid, self._rid, self.session)

@@ -20,6 +20,7 @@ class PlaybackProof:
         voiced = [i for i, block in enumerate(self.frames) if block != bytes(320)]
         self.frames = self.frames[voiced[0]:voiced[-1]+1] if voiced else []
         self.marks = []
+        self.gate = None
 
     def observe(self, block):
         if not self.valid or self.index >= len(self.frames):
@@ -41,10 +42,18 @@ class PlaybackProof:
         return out
 
     def ack(self, mark):
+        if self.gate is None:
+            return self._ack(mark)
+        with self.gate[0].lock:
+            return self._ack(mark)
+
+    def _ack(self, mark):
         if (not self.valid or self.acks >= len(self.marks) or type(mark) is not dict
                 or type(mark.get('generation')) is not int or mark != self.marks[self.acks]):
             return False
         kind = ('playback_started', 'playback_done')[self.acks]
+        if self.gate and not self.gate[0].receipt(self.gate[1],kind):
+            return False
         if not self.dialogue.playback(kind, self.question, self.response, generation=self.generation):
             return False
         self.acks += 1

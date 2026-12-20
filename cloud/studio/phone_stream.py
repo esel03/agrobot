@@ -5,6 +5,10 @@ from contextlib import suppress
 from hashlib import file_digest
 from pathlib import Path
 import io, select, socket, struct, time, wave
+from threading import BoundedSemaphore, Thread
+from uuid import uuid4
+
+_PREFIX_SLOT = BoundedSemaphore(1)
 import numpy as np
 
 ZERO = bytes(320)
@@ -132,16 +136,71 @@ class Duplex:
         self.quiet_attempts=0
         self.cut=0
         self.answered=0
+        self.speed = getattr(self.session,'speed',None)
+        self.guard = None
+        self._block = self._last_prefix = 0
+        self._batch = self._input = None
+        self._prefix_done = False
+        self._started = False
 
-    def process(self,audio):
+    def _background(self,turn,number,wav):
+        try:
+            self.session.prefix(turn,number,wav)
+        finally:
+            _PREFIX_SLOT.release()
+
+    def _prefix(self):
+        if (not self.speed or not self.speed.enabled or not self.session._stream_turn
+                or not (self.speed.flags.get('partial') or self.speed.flags.get('adaptive'))
+                or not self.ear.voiced or self.ear.quiet>12):
+            return
+        length = len(self.ear.voiced)
+        if length<12800 or length-self._last_prefix<3840:
+            return
+        if not _PREFIX_SLOT.acquire(blocking=False):
+            return
+        self._last_prefix = length
+        self._block += 1
+        try:
+            args = (self.session._stream_turn,self._block,wave_data(bytes(self.ear.voiced)))
+            Thread(target=self._background,args=args,daemon=True,name='phone-prefix').start()
+        except BaseException:
+            _PREFIX_SLOT.release()
+            raise
+
+    def _select_again(self):
+        wav,done=self.session._render_individual(self.session._last_input)
+        return (samples(self.convert(wav)) if wav else b''),done
+
+    def _ready(self):
+        return not (self.call.stop.is_set() or self.ear.voiced or self.waiting or
+                    self.sent_epoch!=self.epoch or self.session._closed.is_set()
+                    or self.session._cancel.is_set())
+
+    def process(self,audio,turn=None,revision=0):
         if audio is None:
             last = self.quiet_attempts>=2
             result = self.session.goodbye() if last else self.session._speak('Я на связи. Вы меня слышите?')
         else:
-            result,last = self.session.respond(audio)
+            result,last = (self.session.respond(audio,stream_turn=turn,stream_rev=revision)
+                           if turn is not None else self.session.respond(audio))
         return (samples(self.convert(result)) if result else b''),last
 
     def interrupt(self):
+        if self.speed:
+            with self.speed.lock:
+                # A cancel during ASR keeps the original uncommitted PCM, once.
+                if (self.job and self._input and self._batch is not None and
+                        getattr(self.session,'_accepted_turn',None) != self._batch):
+                    self.waiting.appendleft((self.epoch,self._input))
+                    self._input = None
+                if self.speed.enabled:
+                    self.guard = None
+                    self._last_prefix=self._block=0
+                    self.session._stream_turn = uuid4().hex
+                    self.speed.begin(self.session._stream_turn)
+                else:
+                    self.session._stream_turn = uuid4().hex if self.speed._mark else None
         self.epoch+=1
         if self.waiting and self.waiting[-1][1] is None:
             self.waiting.pop()  # Discard only the queued idle prompt.
@@ -159,6 +218,8 @@ class Duplex:
         self.call.status='listening'
 
     def queue_speech(self,wav):
+        if self.speed and (self.speed.enabled or self.speed._mark):
+            self.speed.note('detector',turn=self.session._stream_turn)
         # The old worker may still be unwinding while the caller adds a
         # correction. Preserve both utterances, including their natural pauses.
         if self.waiting:
@@ -176,6 +237,7 @@ class Duplex:
                 self.interrupt()
             else:
                 self.queue_speech(event)
+        self._prefix()
 
     def incoming(self,sock):
         data=sock.recv(8192)
@@ -223,7 +285,10 @@ class Duplex:
                         job,self.job=self.job,None
                         if self.sent_epoch==self.epoch:
                             response,self.ending=job.result()
-                            if self.was_speech and self.session.individual is not None:
+                            self._input=None
+                            self.guard=None
+                            self._started=False
+                            if self.was_speech and self.session.individual is not None and not self._batch:
                                 self.session.bind_audio(response,generation=self.sent_epoch)
                             self.output=memoryview(response)
                             self.call.status='speaking'
@@ -240,10 +305,59 @@ class Duplex:
                             # Older ASR batches may update user context, but their
                             # response was never heard and cannot count as asked.
                             self.session.interrupted()
+                    guarded = bool(self.output and self._batch is not None and self.session._guard_turn)
+                    if guarded and not self._started:
+                        # Drain all earlier input before first speech. Never promote readiness
+                        # of a synthesized buffer to evidence that it has been played.
+                        if (self.pending or any(self.ear.votes) or select.select([sock],[],[],0)[0]):
+                            sock.sendall(PCM_HEADER+ZERO)
+                            self.ear.played(ZERO)
+                            continue
+                        d=self.session.individual
+                        if (d is not None and self.session._outgoing and not d.free and d.before_audio()):
+                            self.output=memoryview(b'')
+                            if d.selected is not None:
+                                self.job=executor.submit(self._select_again)
+                            else:
+                                self.speed.invalidate('selection_expired')
+                            continue
+                        if d is not None:
+                            self.session.bind_audio(bytes(self.output),generation=self.sent_epoch)
+                        proof=self.session._playback
+                        response_id=proof.response if proof else uuid4().hex
+                        self.guard=self.speed.authorize(self._batch,response_id,self.sent_epoch,
+                            current=self._ready,choice=self.session._speed_choice)
+                        self.session._guard_token=self.guard
+                        if proof is not None:
+                            proof.gate=(self.speed,self.guard)
+                        if not self.guard or proof is not None and not proof.valid:
+                            self.output=memoryview(b'')
+                            self.session.interrupted()
+                            self.ending=False
+                            continue
                     if self.output:
                         part=bytes(self.output[:320]).ljust(320,b'\0')
                         self.output=self.output[320:]
                         idle=now
+                        if guarded:
+                            if not self.speed.frame(self.guard,lambda:sock.sendall(PCM_HEADER+part),
+                                                    current=self._ready):
+                                self.output=memoryview(b'')
+                                self.session.interrupted()
+                                self.ending=False
+                                continue
+                            self._started=True
+                        else:
+                            measured = (not self._started and self.speed and self.speed._mark
+                                        and getattr(self,'was_speech',False) and self.session._stream_turn)
+                            if measured:
+                                tags=dict(turn=self.session._stream_turn,source='regular',
+                                    generation=self.sent_epoch,candidate=uuid4().hex)
+                                self.speed.note('authorized',**tags)
+                            sock.sendall(PCM_HEADER+part)
+                            if measured:
+                                self._started=True
+                                self.speed.note('first_sent',**tags)
                         if not self.output:
                             self.answered+=1
                             self.call.status='listening'
@@ -251,7 +365,7 @@ class Duplex:
                         part=ZERO
                         if self.ending and now-idle>=.14:
                             return 'completed'
-                    sock.sendall(PCM_HEADER+part)
+                        sock.sendall(PCM_HEADER+part)
                     self.ear.played(part)
                     if self.ear.voiced or self.job or self.output or self.ending:
                         idle=now if not self.ending or self.output else idle
@@ -262,13 +376,20 @@ class Duplex:
                     if self.waiting:
                         self.sent_epoch,utterance=self.waiting.popleft()
                         self.was_speech=utterance is not None
+                        if not self.was_speech and self.speed:
+                            self.session._guard_turn=None
                         if self.was_speech:
                             self.call.turns+=1
                         self.call.status='processing'
-                        self.job=executor.submit(self.process,utterance)
+                        self._batch=(self.session._stream_turn if self.speed and self.speed.enabled
+                                     and self.was_speech else None)
+                        self._input=utterance
+                        self.job=executor.submit(self.process,utterance,self._batch,self._block+1)
                 return 'stopped' if self.call.stop.is_set() else 'timeout'
             finally:
                 self.output=memoryview(b'')
+                if self.speed:
+                    self.speed.close()
                 if self.job:
                     self.session.cancel_generation()
                 with suppress(OSError):

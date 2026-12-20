@@ -2375,7 +2375,7 @@ function editorPage(){
     `<div class="stack legacy">${simulateView()}</div>`:
     `<div class="split"><div class="ed-primary"><div class="box pad stack">${(views[S.tab]||edScript)()}</div>${edMore()}</div>${edRail()}</div>`;
   return `<div class="pagehead between"><div><h1>ИИ-менеджеры и кампании</h1></div>
-    <div class="actions">${window.dualSettings?.entry()||''}${edButton('save','','Сохранить черновик','','btn',S.dirty?'':'disabled')}${edButton('publish','','Проверить изменения','','btn main')}</div></div>
+    <div class="actions">${window.dualSettings?.entry()||''}${window.speedSettings?.entry()||''}${edButton('save','','Сохранить черновик','','btn',S.dirty?'':'disabled')}${edButton('publish','','Проверить изменения','','btn main')}</div></div>
     <section class="ed"><div class="between ed-nav"><div class="tabs">${editorTabs.map(([key,label])=>edButton('tab',key,label,'','',`aria-pressed="${S.tab===key}"`)).join('')}</div>
     <span class="muted sm" id="ed-status" role="status">${S.dirty?'Не сохранено':esc(S.tab==='simulate'?'Публикация '+(published||'—'):status)}</span></div>
     ${main}${edSheetView()}</section>`;

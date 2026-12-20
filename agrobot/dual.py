@@ -246,6 +246,8 @@ class Dual:
             for op, cid, control in tuple(self._active.values()):
                 if (op, cid) == (operation, campaign):
                     control.cancel()
+        from .speed_settings import notify
+        notify(self, campaign)
         return self.options(operation, campaign)
 
     def rollback(self):

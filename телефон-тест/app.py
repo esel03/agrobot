@@ -66,6 +66,7 @@ class Call:
         self.answer = asyncio.Event()
         self.stopped = asyncio.Event()
         self.frames = asyncio.Queue(maxsize=12)
+        self.reset_sent = self.reset_ack = 0
         self.ready = False
         self.job = None
 
@@ -116,7 +117,15 @@ class Call:
             pcm.extend(await reader.readexactly(size))
             while len(pcm) >= 320:
                 async with self.line.sending:
+                    session = self.voice.session
+                    if session._flush_id != self.reset_sent:
+                        self.reset_sent = session._flush_id
+                        await asyncio.wait_for(self.line.socket.send_json(dict(state='reset_audio',
+                            call_id=self.voice.id,reset_id=self.reset_sent)), 2)
+                    # After a reset, do not replay tail frames in flight on the PBX leg.
                     block = bytes(pcm[:320])
+                    if self.reset_sent and session._guard_token is None and session.speed.enabled and session._guard_turn:
+                        block = bytes(320)
                     await asyncio.wait_for(self.line.socket.send_bytes(block), 2)
                     proof = self.voice.session._playback
                     if proof is not None:
@@ -273,7 +282,12 @@ def install(app, service, studio):
                 else:
                     message = json.loads(event['text'])
                     if (call and type(message) == dict and message.get('call_id') == call.voice.id):
-                        if message.get('op') == 'played':
+                        if message.get('op') == 'player_empty':
+                            ident=message.get('reset_id')
+                            if type(ident) is int and ident==call.reset_sent and ident>call.reset_ack:
+                                call.reset_ack=ident
+                                call.voice.session.speed.note('player_empty')
+                        elif message.get('op') == 'played':
                             proof = call.voice.session._playback
                             if proof is not None and call.ready and not call.stopped.is_set():
                                 proof.ack(message.get('marker'))
