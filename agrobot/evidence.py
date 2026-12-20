@@ -451,7 +451,7 @@ def _summary(db, row):
     return out
 
 
-def list_attempts(db, actor, contact_id=None, *, run_id=None):
+def list_attempts(db, actor, contact_id=None, *, run_id=None, include_contact=False):
     """Past attempts are selected by actual campaign contact, never by a shared phone."""
     with _transaction(db):
         owner, campaign = _scope(actor)
@@ -461,10 +461,21 @@ def list_attempts(db, actor, contact_id=None, *, run_id=None):
                                  WHERE k.contact_id=? AND k.campaign_id=? AND p.owner_id=?''',
                               (contact_id, campaign, owner)).fetchone():
                 raise PermissionError('Недоступный контакт')
-        rows = db.execute(_ATTEMPTS + ''' AND (? IS NULL OR a.contact_id=?)
-                          ORDER BY julianday(a.started_at),a.rowid''', (owner, campaign, contact_id, contact_id))
-        return [_summary(db, row) for row in rows if _visible(actor, row)
-                and (run_id is None or row['run_id'] == run_id)]
+        query = _ATTEMPTS + ''' AND (? IS NULL OR a.contact_id=?)
+                                 ORDER BY julianday(a.started_at),a.rowid'''
+        if include_contact:
+            query = '''SELECT q.*, EXISTS(SELECT 1 FROM refusals f WHERE f.attempt_id=q.attempt_id)
+                       AS has_refusal FROM (''' + query + ') q'
+        rows = []
+        for row in db.execute(query, (owner, campaign, contact_id, contact_id)):
+            if not _visible(actor, row) or run_id is not None and row['run_id'] != run_id:
+                continue
+            summary = _summary(db, row)
+            if include_contact:
+                summary.update(enterprise=row['enterprise'], phone_e164=row['phone_e164'],
+                               has_refusal=bool(row['has_refusal']))
+            rows.append(summary)
+        return rows
 
 
 def _safe_code(value):
@@ -578,8 +589,12 @@ def _read_result(db, aid):
     found = db.execute('SELECT body,digest FROM evidence_results WHERE attempt_id=?', (aid,)).fetchone()
     if found is None:
         return None
-    _check(_hash(found[0].encode()) == found[1], 'Нарушена целостность результата')
-    return json.loads(found[0])
+    return _verified_result(*found)
+
+
+def _verified_result(body, digest):
+    _check(_hash(body.encode()) == digest, 'Нарушена целостность результата')
+    return json.loads(body)
 
 
 def _refs(out):

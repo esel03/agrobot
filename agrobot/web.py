@@ -180,13 +180,18 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
 
     @app.get('/static/{name}')
     def asset(name: str):
+        if name.endswith('.woff2'):
+            from .ui_fonts import FONTS
+            if name not in FONTS:
+                raise PermissionError
+            return Response(FONTS[name], media_type='font/woff2')
         if name not in ('app.js', 'style.css'):
             raise PermissionError
         return FileResponse(_STATIC / name)
 
     @app.get('/api/tree')
     def tree():
-        return dict(service.tree(), csrf=csrf, started_at=started_at, studio=dict(studio.capabilities(), training=training is not None, stock=stock is not None))
+        return dict(service.tree(), csrf=csrf, started_at=started_at, studio=dict(studio.capabilities(), iphone=any(getattr(route, 'path', None) == _C + '/iphone' for route in app.routes), training=training is not None, stock=stock is not None))
 
     @app.post('/api/managers')
     def create_manager(body: dict):
@@ -266,6 +271,10 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     @app.post(_C + '/commands')
     def command(cid: str, body: dict):
         return service.command(cid, body)
+
+    @app.get(_C + '/statistics')
+    def statistics(cid: str, request: Request):
+        return service.statistics(cid, request.query_params.multi_items())
 
     @app.get(_C + '/results')
     def results(cid: str, request: Request):

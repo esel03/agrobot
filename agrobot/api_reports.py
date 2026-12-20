@@ -1,10 +1,11 @@
 """Экраны 3 и 4. Чтение и экспорт используют одну область прав и один набор фильтров."""
 
+from datetime import date
 import io
 import re
 import zipfile
 
-from . import evidence, result_export
+from . import call_statistics, evidence, result_export
 from .api_campaigns import now
 from .api_queue import Queue
 from .refusals import RefusalStore
@@ -29,6 +30,29 @@ def selection(pairs, *, exporting=False):
                 raise ValueError(f'{k}: требуется true или false')
             filters[k] = filters[k] == 'true'
     return dict(run_id=params.get('run_id') or None, manager_id=params.get('manager_id') or None, filters=filters)
+
+
+def statistics_selection(pairs):
+    params = {}
+    for key, value in pairs:
+        if key not in ('days', 'end', 'goal_stage') or key in params or not isinstance(value, str):
+            raise ValueError('filters: недопустимый фильтр или повтор параметра')
+        params[key] = value
+    days = params.get('days', '30')
+    if days not in ('7', '30', '90'):
+        raise ValueError('days: выберите 7, 30 или 90 дней')
+    end = params.get('end')
+    if end is not None:
+        try:
+            if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', end):
+                raise ValueError()
+            end = date.fromisoformat(end)
+        except ValueError:
+            raise ValueError('end: требуется дата ГГГГ-ММ-ДД') from None
+    goal = params.get('goal_stage')
+    if goal is not None and not goal.strip():
+        raise ValueError('goal_stage: выберите этап воронки')
+    return dict(days=int(days), end=end, goal_stage=goal)
 
 
 def archive_csv(files):
@@ -61,6 +85,14 @@ class Reports(Queue):
         super().__init__(path, owner_id, **options)
         with self.db(True) as db:
             evidence.install(db)
+
+    def statistics(self, cid, pairs, *, instant=None):
+        with self.db() as db:
+            campaign = self.campaign(cid, db)
+            options = statistics_selection(pairs)
+            if not campaign['published_version']:
+                return dict(state='unpublished', campaign_id=cid, review=call_statistics.empty_review(), recent=[])
+            return call_statistics.overview(db, self.actor(cid), cid, instant or now(), **options)
 
     def results(self, cid, pairs):
         params = list(pairs)
@@ -111,7 +143,8 @@ class Reports(Queue):
     def history(self, cid, contact_id=None, run_id=None):
         with self.db() as db:
             self.campaign(cid, db)
-            return dict(rows=evidence.list_attempts(db, self.actor(cid), contact_id, run_id=run_id or None))
+            return dict(rows=evidence.list_attempts(db, self.actor(cid), contact_id, run_id=run_id or None,
+                                                    include_contact=True))
 
     def detail(self, cid, aid):
         with self.db() as db:

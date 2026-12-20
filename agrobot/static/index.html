@@ -1,21 +1,17 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#123f37">
+  <meta name="theme-color" content="#090909">
   <meta name="referrer" content="no-referrer">
-  <title>Agrobot · Управление кампаниями</title>
+  <title>AI / Management · Agrobot</title>
   <link rel="stylesheet" href="/static/style.css">
   <script defer src="/static/app.js"></script>
 </head>
 <body>
   <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     <defs>
-      <symbol id="brand" viewBox="0 0 40 40">
-        <path fill="#d5ef8c" d="M1 21a19 19 0 0 1 38 0c-6-4-12-5-19-2-6-3-13-3-19 2Z"/>
-        <path fill="#fff" d="M2 25c9-6 22-4 30 9l-5 3C20 26 12 24 4 29Zm4 7c7-4 13-1 17 6-7 1-13-1-17-6Zm20-11c6-1 10 1 12 4l-2 5q-5-7-10-9Z"/>
-      </symbol>
       <symbol id="team" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20v-1a6.5 6 0 0 1 13 0v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 3.5 5v1"/></symbol>
       <symbol id="phone" viewBox="0 0 24 24"><path d="m6 3 3 5-2 3q2 4 6 6l3-2 5 3-1 3C12 23 1 12 3 4Z"/><path d="M14 3a7 7 0 0 1 7 7m-7-3a3 3 0 0 1 3 3"/></symbol>
       <symbol id="board" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9v6m4-6v3m4-3v7"/></symbol>
@@ -30,40 +26,13 @@
       <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5Zm8 0v6h6M9 13h6m-6 4h6"/></symbol>
       <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
       <symbol id="wave" viewBox="0 0 24 24"><path d="M3 11v2m4-7v12m5-15v18m5-14v10m4-7v4"/></symbol>
-      <symbol id="fields" viewBox="0 0 460 260">
-        <defs>
-          <clipPath id="frame"><path d="M26 223C-6 62 146-1 248 38c50 20 74-20 142 6 55 21 73 115 30 179Z"/></clipPath>
-        </defs>
-        <g clip-path="url(#frame)">
-          <path fill="#d7ece2" d="M0 0h460v245H0z"/>
-          <circle cx="291" cy="96" r="54" fill="#f3cb6b"/>
-          <path fill="#9fc586" d="M0 131Q126 70 282 151Q383 93 465 100v160H0Z"/>
-          <path fill="#609e82" d="M0 169Q208 121 288 151T465 102v161H0Z"/>
-          <path fill="#245d4f" d="M0 145Q167 120 381 256H0Z"/>
-          <path fill="#327662" d="M107 247Q297 113 475 144v120H107Z"/>
-          <g fill="none" stroke="#abd49a" stroke-width="2">
-            <path d="M21 171q71-13 147 32M9 187q66-10 138 28M7 204q61-7 106 21"/>
-            <path d="M152 247q136-91 295-99M223 244q109-72 226-89M298 239q62-51 152-74M369 232q34-30 85-54"/>
-          </g>
-          <g fill="#16473e"><path d="M106 145q-18-8-4-53 4-13 8 0 14 45-4 53Zm24 2q-15-6-3-41 3-10 6 0 13 35-3 41Z"/><path d="M104 137h4v17h-4zm24 3h4v14h-4z"/></g>
-          <path fill="none" stroke="#386852" stroke-width="2" d="M159 68q7-2 11 4 3-7 11-7m0 14q6-2 9 3 3-6 9-6"/>
-        </g>
-        <g stroke="#f8fff8" stroke-linecap="round" stroke-width="5"><path d="M191 127v8m10-21v34m10-41v48m10-33v18m10-29v40m10-29v18m10-14v10"/></g>
-      </symbol>
     </defs>
   </svg>
   <a class="skip" href="#content">Перейти к содержимому</a>
-  <header class="mast">
-    <div class="brand"><svg aria-hidden="true"><use href="#brand"/></svg>Agrobot</div>
-    <nav id="nav" aria-label="Разделы"></nav>
-    <div class="utilities">
-      <button type="button" class="icon" data-act="refresh" aria-label="Обновить данные" title="Обновить данные"><svg class="ico"><use href="#refresh"/></svg></button>
-      <button type="button" class="icon toggle" data-act="tree" aria-controls="sidebar" aria-expanded="false" aria-label="Выбрать кампанию"><svg class="ico"><use href="#menu"/></svg></button>
-    </div>
-  </header>
+  <header></header>
   <div id="shell">
-    <aside id="sidebar" aria-label="Менеджеры и кампании"></aside>
-    <main id="content" tabindex="-1">
+    <dialog id="sidebar" aria-label="Менеджеры и кампании"></dialog>
+    <main id="content" class="wrap" tabindex="-1">
       <div id="notice" role="alert" hidden></div>
       <div id="workspace"><p class="loading">Загружаем кампании…</p></div>
     </main>

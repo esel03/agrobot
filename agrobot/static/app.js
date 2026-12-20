@@ -11,7 +11,7 @@ const enc = id => {
 };
 const icon = name => name ? `<svg class="ico" aria-hidden="true"><use href="#${name}"/></svg>` : '';
 const button = (act, label, glyph='', id='', css='', attributes='') =>
-  `<button type="button" class="${css}" data-act="${act}" data-id="${esc(id)}" ${attributes}>${icon(glyph)}${esc(label)}</button>`;
+  `<button type="button" class="btn ${css}" data-act="${act}" data-id="${esc(id)}" ${attributes}>${icon(glyph)}${esc(label)}</button>`;
 const add = (kind, label) => button(kind,label,'plus','','small');
 const remove = (kind,id) => button(kind,'Удалить','close',id,'danger small flat');
 const empty = (title, hint='', action='', glyph='file') => `<div class="empty">
@@ -58,7 +58,7 @@ const pages = [['team','Менеджеры и кампании','ИИ-менед
   ['board','Воронка и отказы','Воронка, таблицы и база отказов'],['time','Журнал звонков']];
 const root = $('#workspace'), modal = $('#dialog'), notice = $('#notice');
 const S = {tree:null, page:[0,1,2,3].includes(Number(query.get('screen'))-1)?Number(query.get('screen'))-1:0,
-  manager:null,c:null,p:null,tab:'dialogue',queue:null,dirty:false,run:'',filters:{},mode:'board',
+  manager:null,c:null,p:null,tab:'dialogue',queue:null,dirty:false,run:'',filters:{},mode:'home',
   rows:[],refusals:[],attempts:[],selected:[],docs:[],example:null,checked:new Set(),scope:'campaign'};
 const campaign = suffix => `/campaigns/${enc(S.c.id)}${suffix}`;
 const tpl = k => k==='blank'?'С чистого листа':k==='rental'?'Прокат':k==='agro'?'Агро':k;
@@ -156,7 +156,7 @@ function field(path,label,type='text',choices=[],extra='',cls='') {
 const grid=(content,cls='')=>`<div class="grid ${cls}">${content}</div>`;
 const tabs=(entries,value,act)=>`<div class="tabs">${entries.map(([id,text])=>button(act,text,'',id,
   id===value?'selected':'',`aria-pressed="${id===value}"`)).join('')}</div>`;
-function wipeErrors(){notice.hidden=true; $('#dialog-error')?.replaceChildren();}
+function wipeErrors(){$('#ed-error')?.replaceChildren();notice.hidden=true; $('#dialog-error')?.replaceChildren();}
 let timer, busy=false;
 let voiceURL=null, currentTurn=null;
 function releasePreview(){
@@ -676,7 +676,7 @@ function flash(text){
   timer=setTimeout(()=>{n.hidden=true;},3900);
 }
 function report(err) {
-  const where=modal.open?$('#dialog-error'):notice;
+  const where=modal.open?$('#dialog-error'):($('#ed-detail[open] #ed-error')||notice);
   where.hidden=false;
   where.textContent=[err.path,err.message||'Не удалось выполнить действие'].filter(Boolean).join(' · ');
   const path=String(err.path || '').replace(/\[(\d+)\]/g,'.$1');
@@ -722,24 +722,26 @@ function uuid(){
   b[6]=b[6]&15|64;b[8]=b[8]&63|128;
   return Array.from(b,(v,i)=>[4,6,8,10].includes(i)?'-'+v.toString(16).padStart(2,'0'):v.toString(16).padStart(2,'0')).join('');
 }
-function dialog(title,content,submit,handler) {
-  modal.innerHTML=`<form id="modal-form"><div class="row"><h2 id="dialog-title">${esc(title)}</h2>
-      ${button('close','','close','','flat icon','aria-label="Закрыть"')}</div>
-    <div id="dialog-error" role="alert"></div>${content}
-    <footer>${button('close',submit?'Отмена':'Закрыть')}${submit?`<button class="primary" type="submit">${esc(submit)}</button>`:''}</footer></form>`;
+function dialog(title,content,submit,handler,css=''){
+  pauseDialogAudio();modal.className=css;
+  modal.innerHTML=`<form id="modal-form"><div class="modalhead between"><h2 id="dialog-title">${esc(title)}</h2>
+      ${ib('close','Закрыть','x')}</div>
+    <div class="body"><div id="dialog-error" role="alert"></div>${content}
+    <footer class="modalfoot">${button('close',submit?'Отмена':'Закрыть')}${submit?`<button class="btn main primary" type="submit">${esc(submit)}</button>`:''}</footer></div></form>`;
   if(!modal.open)modal.showModal();
   modal.scrollTop=0;
   $('#modal-form').onsubmit=event=>{
     event.preventDefault();
     task(async()=>{
       const form=event.currentTarget;
+      if(!handler)return;
       const result=await handler(new FormData(form),form);
       if(result!==false && form=== $('#modal-form'))modal.close();
     });
   };
 }
 function markDirty(kind) {
-  S.dirty=kind;
+  S.dirty=kind;editorTrackDirty();
   const flag=$('#dirty');
   if(flag)flag.hidden=false;
 }
@@ -748,7 +750,7 @@ const formButtons=()=>`<div class="actions"><span id="dirty" class="dirty" ${S.d
   ${button('save','Сохранить','save','','secondary')}${S.c&&S.tab!=='profile'?button('publish','Опубликовать','check','','primary'):''}</div>`;
 function renderTree() {
   const sidebar=$('#sidebar'), managers=S.tree.managers;
-  sidebar.innerHTML=`<div class="row"><h2>Менеджеры</h2>${button('new-manager','','plus','','icon','aria-label="Добавить менеджера" title="Добавить менеджера"')}</div>
+  sidebar.innerHTML=`<div class="row"><h2>Менеджеры</h2>${ib("ux-tree-close","Закрыть","x")}${button('new-manager','','plus','','icon','aria-label="Добавить менеджера" title="Добавить менеджера"')}</div>
     ${managers.length?`<div class="roster">${managers.map(m=>`<section>
       ${button('manager',m.name,'team',m.id,'branch '+(S.manager?.id===m.id?'open':''))}
       ${m.usage?`<div class="usage">Занято ${esc(m.usage.used)} из ${esc(m.usage.limit??'∞')} · ${esc(word(m.usage.decision))}</div>`:''}
@@ -770,29 +772,164 @@ function render(){
     if(v)url.searchParams.set(k,v);else url.searchParams.delete(k);
   }
   history.replaceState(null,'',url);
-  $('#nav').innerHTML=pages.map(([glyph,title],i)=>
-    `<button type="button" data-act="page" data-id="${i}" aria-label="${esc(title)}" ${i===S.page?'aria-current="page"':''}>
-    ${icon(glyph)}<span class="full-title">${esc(title)}</span><span class="brief-title">${['Кампании','Очередь','Воронка','Журнал'][i]}</span></button>`).join('');
-  $('#shell').classList.toggle('first',!S.tree.managers.length);
-  renderTree();
+  detachPhone();cancelOverview();renderHeader();
+    renderTree();
   if(!S.tree.managers.length) {
     root.innerHTML=`<section class="welcome"><div><div class="kicker">Голосовые кампании</div><h1>Создайте первого<br>ИИ-менеджера</h1>
       <p>Настройте голос, добавьте сценарий и подготовьте базу контактов для первой кампании.</p>
-      <div class="actions">${button('new-manager','Создать менеджера','plus','','primary large')}${button('templates','Шаблоны','file','','flat')}</div></div>
-      <svg viewBox="0 0 460 260" aria-hidden="true"><use href="#fields"/></svg></section>
+      <div class="actions">${S.tree.studio.iphone?button("iphone-example","Открыть пример для звонка","phone","","primary"):""}${button('new-manager','Создать менеджера','plus','','primary large')}${button('templates','Шаблоны','file','','flat')}</div></div>
+      <div class="ux-voice">${wave()}</div></section>
       <section class="guide">${[['team','Определите роль','Выберите отрасль и представление менеджера.'],['file','Составьте сценарий','Задайте вопросы, поля карточки и правила.'],['phone','Подготовьте очередь','Проверьте контакты и расписание перед запуском.']].map(([g,title,t])=>`<div>${icon(g)}<h3>${title}</h3><p>${t}</p></div>`).join('')}</section>`;
     return;
   }
-  const main=S.c||S.manager;
-  const info=S.c?`${esc(S.manager.name)} <span> / </span> ${esc(tpl(S.c.template))}`:'Профиль ИИ-менеджера';
-  const heading=`<div class="heading"><div><div class="kicker">${info}</div><h1>${esc(main.name)}</h1>
-      <div class="meta">${S.c?pill(S.c.published_version?`Опубликовано · ${S.c.published_version}`:'Не опубликовано',S.c.published_version?'green':''):''}
-      ${pill(S.c?'Черновик · '+S.c.version:'Профиль · '+S.manager.version)}</div></div>
-      ${S.page===0 || (S.page===1&&S.c&&S.tab==='delivery') ? formButtons():button('refresh','Обновить','refresh')}</div>`;
-  root.innerHTML=heading+`<h2 class="sr">${esc(p[2]||p[1])}</h2>`+
-    (!S.c&&S.page!==0?empty('Выберите кампанию','Откройте её в списке менеджеров или создайте новую.',
-    button('new-campaign','Создать кампанию','plus',S.manager.id,'primary')):[configuration,queueView,resultsView,journal][S.page]());
+if(!S.c){
+    const profile=S.page===0;
+    root.innerHTML=`${head(esc(S.manager.name),profile?formButtons():button('tree','Выбрать кампанию','team'),'Профиль ИИ-менеджера')}<div class="legacy">${profile?configuration():empty('Выберите кампанию','Откройте её в списке менеджеров или создайте новую.',button('new-campaign','Создать кампанию','plus',S.manager.id,'primary'))}</div>`;
+    if(S.tree.studio.iphone&&!S.tree.managers.some(m=>m.campaigns.length))root.insertAdjacentHTML('beforeend',button('iphone-example','Открыть пример для звонка','phone','','primary'));
+    return;
+  }
+  root.innerHTML=(S.tree.studio.iphone?'<section class="iphone box row" id="iphone" aria-label="Звонок на iPhone"></section>':'')+[editorPage,queuePage,resultsUI,journalUI][S.page]();
+  if(S.tree.studio.iphone)attachPhone();
+  if(S.page===0)editorAfterRender();
+  if(S.page===1)queueAfterRender();
+  if(S.page===2&&S.mode==='home')void loadOverview();
+
 }
+
+// The only source of call state is the server. Restoring a page issues GETs only.
+let phoneView=null, exampleCommand;
+async function openPhoneExample(){
+  if(!canLeave())return;
+  exampleCommand??=uuid();
+  const result=await api('/iphone/example','POST',{command_id:exampleCommand,confirm:true});
+  if(!result?.mid||!result?.cid)throw Error('Не удалось открыть пример. Обновите список кампаний.');
+  await reload(result.mid,result.cid,0);
+  exampleCommand=null;
+  flash('Пример готов. Откройте Linphone и нажмите «Позвонить на iPhone».');
+}
+function detachPhone(){
+  phoneView?.detach();
+  phoneView=null;
+}
+function attachPhone(){
+  const c=S.c, path=campaign('/iphone'), bar=$('#iphone');
+  let state=null, timer, reader, sending=false;
+  bar.innerHTML=`<div class="iphone-info">${icon('phone')}<div><strong>Linphone · iPhone</strong>
+    <p class="hint" role="status" aria-atomic="true">Проверяем подключение…</p>
+    <div class="iphone-example" hidden><span class="hint">Нужен диалог с ценами?</span>
+      ${button('iphone-example','Открыть пример для звонка','','','flat small')}</div></div></div>
+    <div class="actions">${button('iphone-check','Проверить','refresh','','small flat','hidden')}
+    ${button('iphone-start','Позвонить на iPhone','','','primary','disabled aria-haspopup="dialog"')}
+    ${button('iphone-stop','Завершить звонок','phone','','danger','hidden')}</div>`;
+  const start=bar.querySelector('[data-act=iphone-start]'), stop=bar.querySelector('[data-act=iphone-stop]');
+  const check=bar.querySelector('[data-act=iphone-check]'), hint=bar.querySelector('[role=status]');
+  const example=bar.querySelector('.iphone-example');
+  const priceSource=data=>list(data?.sources).find(s=>s.id&&s.id===c.published_source_id&&list(s.rows).length);
+  const mounted=()=>bar.isConnected&&S.c===c;
+  function detach(){
+    clearTimeout(timer);
+    reader?.abort();
+  }
+  function display(text,ready=false){
+    if(!mounted())return;
+    if(text!==hint.textContent)hint.textContent=text;
+    const active=state?.active===true&&!!state.call_id;
+    bar.classList.toggle('on-call',active);
+    stop.hidden=!active;stop.disabled=sending;stop.dataset.id=active?state.call_id:'';
+    start.hidden=active;start.disabled=!ready||sending;
+    check.hidden=active||sending||!c.published_version;
+    example.hidden=active||sending||!!priceSource(state);
+  }
+  function show(data){
+    if(!mounted())return;
+    if(typeof data?.active!=='boolean'||(data.active&&!data.call_id))
+      throw Error('Сервер не подтвердил состояние звонка.');
+    state=data;
+    const published=!!c.published_version;
+    const versionOK=published&&data.config_version===c.published_version;
+    const ready=versionOK&&data.available===true&&!data.active;
+    const note=data.active?(data.message||'Вызов активен'):
+      !published?'Опубликуйте кампанию, чтобы позвонить.':
+      !versionOK&&data.available?'Кампания изменилась. Обновите данные.':
+      !ready?(data.reason||data.message||'Включите WireGuard и откройте Linphone.'):
+      data.message||'Телефон подключён';
+    display([note,data.turns>0?'Реплик собеседника — '+data.turns:'',
+      ready&&data.voice?'Голос — '+data.voice:''].filter(Boolean).join(' · '),ready);
+    if(data.active)timer=setTimeout(refresh,1800);
+  }
+  async function refresh(){
+    if(!mounted()||sending)return;
+    detach();
+    const ctrl=reader=new AbortController();
+    const deadline=setTimeout(()=>ctrl.abort(),12000);
+    try{
+      const data=await api(path,'GET',undefined,false,ctrl.signal);
+      if(reader!==ctrl||!mounted()||sending)return;
+      show(data);
+      return data;
+    }catch(error){
+      if(reader!==ctrl||!mounted()||sending)return;
+      display('Состояние звонка неизвестно. '+error.message);
+      if(state?.active)timer=setTimeout(refresh,3500);
+    }finally{
+      clearTimeout(deadline);
+      if(reader===ctrl)reader=null;
+    }
+  }
+  async function send(suffix,body){
+    if(!mounted()||sending)return;
+    detach();reader=null;
+    sending=true;
+    display(suffix?'Завершаем звонок…':'Вызываем iPhone…');
+    const ctrl=new AbortController(), deadline=setTimeout(()=>ctrl.abort(),25000);
+    try{
+      const data=await api(path+suffix,'POST',body,false,ctrl.signal);
+      sending=false;
+      show(data);
+    }catch(error){
+      // A timeout may happen after the PBX has accepted a call. Never repeat the POST.
+      sending=false;
+      display('Проверяем состояние звонка…');
+      await refresh();
+      throw error;
+    }finally{clearTimeout(deadline);}
+  }
+  async function confirmCall(){
+    const data=await refresh();
+    if(!data||start.disabled||data.active||!mounted())return;
+    const source=priceSource(data);
+    const stock=stockReady(), command_id=uuid();
+    const price=source?`<details class="iphone-price"><summary>Прайс · ${esc(source.name||source.id)}</summary>
+      ${priceRows(source.rows)}</details>
+      <label class="check"><input type="checkbox" name="price">Разрешаю назвать цены из этого прайса во время звонка</label>`:'';
+    const inventory=stock?'<label class="check"><input type="checkbox" name="stock">Разрешаю проверить наличие на учебном складе без бронирования</label>':'';
+    dialog('Позвонить на iPhone?',`<p>Оставьте Linphone открытым на iPhone. Бот позвонит один раз через Asterisk. Повторного набора и обзвона контактов не будет.</p>
+      <dl><dt>Кампания</dt><dd>${esc(c.name)} · версия ${esc(data.config_version)}</dd>
+      <dt>Менеджер</dt><dd>${esc(S.manager.name)}</dd><dt>Голос</dt><dd>${esc(data.voice)}</dd></dl>
+      ${S.dirty?'<p class="dirty">В звонке прозвучит опубликованная версия. Несохранённые изменения в неё не входят.</p>':''}
+      ${price}${inventory}
+      <p class="hint">Это тестовый разговор без оформления сделок и изменений во внешних системах. Завершить его можно здесь или на телефоне.</p>`,
+      'Позвонить сейчас',async(form,element)=>{
+        if(!mounted()||data.config_version!==S.c.published_version)
+          throw Error('Версия кампании изменилась. Проверьте настройки звонка заново.');
+        element.querySelector('[type=submit]').disabled=true;
+        modal.close();
+        await send('',{command_id,config_version:data.config_version,confirm:true,
+          ...(data.manager_version!=null?{manager_version:data.manager_version}:{}),
+          source_id:source&&form.has('price')?source.id:null,
+          ...(stock&&form.has('stock')?{check_stock:true}:{})});
+      });
+  }
+  phoneView={detach,refresh,confirmCall,stop(id){
+    if(id&&state?.active&&id===state.call_id)return send('/stop',{call_id:id});
+    return refresh();
+  }};
+  void refresh();
+}
+window.addEventListener('pageshow',event=>{if(event.persisted)void phoneView?.refresh();});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&!modal.open)void phoneView?.refresh();
+});
 
 
 const edits=[['dialogue','Сценарий'],['schema','Поля карточки'],['knowledge','База знаний'],
@@ -1022,20 +1159,6 @@ function readSample() {
 const schedule=[['pause_minutes','Общая пауза, мин'],['recheck_minutes','Повторная проверка, мин'],
   ['cross_campaign_minutes','Пауза между кампаниями, мин'],['lateness_minutes','Допуск опоздания, мин'],
   ['protection_minutes','Защита мощности, мин'],['stale_seconds','Проверка активности, с'],['asr_final_seconds','Ожидание конца реплики, с']];
-function deliveryView() {
-  const p='c.blocks.delivery.', d=S.c.blocks.delivery;
-  return panel('Подключение и расписание',grid(
-    field(p+'line_id','Линия ОАТС','select',[['','Выберите линию'],...S.tree.lines])+
-    field(p+'did','Исходящий номер','select',[['','Выберите номер'],...S.p.dids.filter(x=>S.tree.dids.includes(x))])+
-    field(p+'timezone','Часовой пояс кампании')+field(p+'window_start','Начало рабочего окна','time')+
-    field(p+'window_end','Конец рабочего окна','time')+field(p+'evening_start','Начало вечера','time'),'three')+
-    '<h3>Дни недели</h3><div class="checks">'+['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map((day,i)=>
-      `<label class="check"><input type="checkbox" data-array="${p}days" value="${i+1}" ${d.days.includes(i+1)?'checked':''}> ${day}</label>`).join('')+'</div>',
-    'Часовой пояс контакта имеет приоритет над часовым поясом кампании.')+
-    panel('Ограничения кампании',grid([['attempt_limit','Попыток на номер'],['busy_minutes','При занятости, мин'],
-      ['no_answer_minutes','Если нет ответа, мин'],['weight','Вес в очереди'],['limit','Параллельных звонков']].map(([k,l])=>
-        field(p+k,l,'number',[],'min="1" step="1"')).join(''),'three'));
-}
 function cancellation(j){
   if(j.state==='waiting'&&['initial','retry'].includes(j.basis))return 'cancel_waiting';
   if(['waiting','held','reserved','admitted'].includes(j.state)&&['schedule_date','callback_evening'].includes(j.basis))return 'cancel_slot';
@@ -1051,78 +1174,6 @@ function promisePanel(q) {
       return [esc(c?.enterprise||c?.phone||job?.contact_id||'—'),esc(date(v.due_at)),esc(date(v.deadline)),
         v.protected?pill('Защищена','green'):'Не зарезервирована',v.at_risk?pill('Под риском','red'):'Не выявлен'];
     })),`По состоянию на ${date(q.now)}.`);
-}
-function queueView(){
-  const q=S.queue, jobs=list(q.jobs), contacts=list(q.contacts), selected=q.run_id;
-  const strip=tabs([['queue','Очередь'],['contacts','Контакты'],['delivery','Телефония'],['limits','Лимиты и время']],S.tab,'tab');
-  if(S.tab==='delivery')return strip+deliveryView();
-  if(S.tab==='limits'){
-    return strip+panel('Загрузка ресурсов',q.resources.length?table(['Ресурс','Занято','Защищено','Предел','Версия',''],q.resources.map((r,i)=>
-      [esc(word(r.kind||r.resource_key)),esc(r.used),esc(r.protected??'—'),esc(r.limit??'Не задан'),esc(r.version),button('limit','Изменить','',i,'small')])):empty('Ресурсы не назначены'))+
-      panel('Общие интервалы',`<form id="timing">${grid(schedule.map(([k,l])=>input(l,k,q.time.values[k],'number',
-        `required min="${['pause_minutes','cross_campaign_minutes'].includes(k)?0:1}" step="1"`)).join(''),'three')}
-        <p id="heartbeat" class="hint" ${q.time.values.stale_seconds>10?'hidden':''}>Проверка не реже, чем раз в 10 секунд, может вызвать лишние сверки активности.</p>
-        <button class="primary">Сохранить интервалы</button></form>`,
-        'Действуют для всех кампаний этого владельца. Изменения не создают звонков.');
-  }
-  if(S.tab==='contacts')return strip+panel('Контакты кампании',
-    contacts.length?`<div class="row"><label class="check"><input type="checkbox" id="check-all" ${contacts.some(c=>!c.blocked)&&contacts.every(c=>c.blocked||S.checked.has(c.contact_id))?'checked':''}> Все доступные</label>
-      ${button('start','Начать запуск','phone','','primary')}</div>`+
-      table(['','Предприятие','Телефон','Часовой пояс','Ограничение'],contacts.map(c=>[
-        `<input type="checkbox" aria-label="Выбрать ${esc(c.phone)}" data-contact="${esc(c.contact_id)}"
-          ${S.checked.has(c.contact_id)?'checked':''} ${c.blocked?'disabled':''}>`,esc(c.enterprise||'—')+(c.fields&&Object.keys(c.fields).length?details(c.fields):''),`<span class="phone-number">${esc(c.phone)}</span>`,
-        esc(c.timezone||'По кампании'),c.active_run_id?button('active-run','Уже в работе','',c.active_run_id,'flat small'):c.blocked?stage('blocked'):'—'])):
-      empty('Контактов пока нет','Загрузите CSV или вставьте таблицу из буфера обмена.','', 'team'),
-    `Записей в базе: ${contacts.length}. Перед запуском выберите получателей.`,button('import','Импорт контактов','plus','','small'));
-  const metrics=[['Контакты',contacts.length],['Задания',jobs.length],['Обещания под риском',q.at_risk??'Нет оценки']];
-  return strip+`<div class="stats">${metrics.map(([k,v])=>`<div><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>`+
-    panel('Запуски',`${selected?`<div class="inline">${select('Запуск','run',q.runs.map(r=>[r.run_id,r.run_id+' · '+word(r.state)]),selected,'id="run-picker"')}
-      ${stage(q.state)}${button('pause','Приостановить')}${button('resume','Возобновить')}</div>
-      <p class="hint">Паузы: ${list(q.pauses).map(v=>esc(word(v))).join(', ')||'нет'}</p>`:
-      empty('Нет запусков','Подготовьте выборку контактов и укажите срок.',button('tab','Открыть контакты','team','contacts','primary'),'phone')}`,
-      'Внешний набор выключен. Время указано для зоны '+zone()+'.',button('import','Импорт контактов','plus','','small'))+
-    promisePanel(q)+panel('Очередь и отложенные звонки',jobs.length?table(['Получатель','Задание и линия','Проверить задание','Набор не ранее','Причина','Управление'],jobs.map((j,i)=>{
-      const c=contacts.find(v=>v.contact_id===j.contact_id);
-      const cancel=cancellation(j);
-      const times=`<small>Проверено · ${esc(date(j.checked_at))}</small>`;
-      const reason=word(j.reason||j.basis||'—');
-      return [`${esc(c?.enterprise||c?.phone||j.contact_id)}<small>Срок · ${esc(date(j.due_at))}</small>`,
-        stage(j.state)+`<small>${esc(word(j.line_status||'Нет попытки'))}</small>${j.next_action==='manager_review'?pill('Передано на разбор','red'):''}`,
-        esc(date(j.next_check_at))+times,
-        j.dial_not_before?esc(date(j.dial_not_before)):j.state==='waiting'?'Срок неизвестен · нужна сверка':'—',
-        `${esc(reason)}${j.limiter&&j.limiter!==j.reason?`<small>${esc(word(j.limiter))}</small>`:''}`,
-        `<div class="job-actions">${button('job','Разобрать','',i,'small')}${cancel?button('cancel-slot',cancel==='cancel_slot'?'Отменить слот':'Отменить','',i,'danger small flat'):''}</div>`];
-    }),'jobs'):empty('В очереди нет заданий'));
-}
-function importBox(){
-  const old=S.importDraft||{};
-  const extras=(S.c.published_version?S.c.published_fields:S.c.blocks.schema.fields)
-    .filter(f=>!['phone','enterprise','timezone'].includes(f.key)&&f.type!=='array<object>');
-  dialog('Импорт контактов',`<p>CSV разделяется запятыми, вставленная таблица — табуляцией. Первая строка содержит заголовки.</p>
-    ${grid(select('Источник','source',[['csv','CSV'],['paste','Вставка таблицы']],old.source)+
-      box('Файл в UTF-8','<input type="file" id="contact-file" accept=".csv,.tsv,.txt">'))}
-    ${box('Таблица','<textarea name="text" rows="6" required>'+esc(old.text)+'</textarea>')}
-    <h3>Названия колонок в таблице</h3>${grid(input('Телефон','phone',old.phone??'phone','text','required')+
-      input('Предприятие','enterprise',old.enterprise)+input('Часовой пояс','timezone',old.timezone)+
-      extras.map((f,i)=>input((f.label||f.key)+(f.required_before_call?' · обязательно':''),'x'+i,old['x'+i]||'')).join(''),'three')}`,
-    'Проверить строки',async data=>{
-      const values=S.importDraft=Object.fromEntries(data);
-      const mapping=Object.fromEntries(['phone','enterprise','timezone'].filter(k=>values[k].trim()).map(k=>[k,values[k].trim()]));
-      for(const [i,f] of extras.entries()){
-        const col=values['x'+i]?.trim();
-        if(col)Object.defineProperty(mapping,f.key,{value:col,enumerable:true});
-      }
-      const preview=await api(campaign('/import/preview'),'POST',{source:values.source,text:values.text,mapping});
-      dialog('Проверка контактов',`<p>Принято: ${esc(preview.accepted)} · Дубли: ${esc(preview.duplicates)} · Ошибки: ${esc(preview.errors)}</p>`+
-        table(['Строка','Телефон','Предприятие','Статус','Замечания'],preview.rows.map(r=>[esc(r.row_number),`<span class="phone-number">${esc(r.phone)}</span>`,
-        esc(r.enterprise)+(r.fields?details(r.fields):''),stage(r.status),Object.keys(r.errors).length?details(r.errors):'—']))+button('import','Исправить таблицу'),
-        preview.accepted?'Подтвердить импорт':'',async()=>{
-          const receipt=await api(campaign('/import'),'POST',{import_id:preview.import_id});
-          S.importDraft=null;S.tab='contacts';S.checked=new Set(list(receipt.contact_ids));
-          await loadQueue();render();flash('Импорт подтверждён');
-        });
-      return false;
-    });
 }
 async function loadQueue(){
   S.queue=await api(campaign('/queue')+(S.run?'?run_id='+enc(S.run):''));
@@ -1170,20 +1221,6 @@ function pauseDialog(kind){
       return command(kind,{level,...(level==='manager'?{manager_id:managerID}:{})});
     });
 }
-function startDialog(){
-  const selected=S.queue.contacts.filter(c=>!c.blocked&&S.checked.has(c.contact_id));
-  if(!selected.length)throw Error('Выберите хотя бы один доступный контакт.');
-  if(!S.c.published_version)throw Error('Сначала опубликуйте кампанию.');
-  dialog('Создать запуск',`<p>Кампания «${esc(S.c.name)}». Получателей: ${selected.length}. Внешний набор выключен.</p>
-    ${grid(input('Начать','start','','datetime-local')+input('Завершить','end','','datetime-local'))}
-    <p class="hint">Время браузера · ${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}. Если начало не задано, запуск начнётся сразу.</p>`,
-    'Подтвердить запуск',data=>{
-      const body={contact_ids:selected.map(r=>r.contact_id)};
-      if(data.get('start'))body.starts_at=new Date(data.get('start')).toISOString();
-      if(data.get('end'))body.ends_at=new Date(data.get('end')).toISOString();
-      return command('start',body);
-    });
-}
 const plainFilters=(filters=S.filters)=>Object.fromEntries(Object.entries(filters).filter(([,v])=>v!==''&&v!=null));
 async function getResults(filters=S.filters) {
   const filter=new URLSearchParams(plainFilters(filters));
@@ -1201,7 +1238,8 @@ async function getResults(filters=S.filters) {
   }
 }
 function filterChanged(){
-  const form=$('#filters');
+  const form=$('#dialog[open] [data-filters]');
+  if(S.page===2&&S.mode!=='refusals'&&$('#search')&&$('#search').value!==(S.filters.q||''))return true;
   if(!form)return false;
   const draft=plainFilters(Object.fromEntries(new FormData(form))), applied=plainFilters();
   return [...Object.keys(draft),...Object.keys(applied)].some(k=>draft[k]!==applied[k]);
@@ -1224,60 +1262,6 @@ function fact(cell,aid) {
     (cell.status?`<span class="muted">${esc(word(cell.status))}</span>`:'')+links.join('');
 }
 const who=r=>val(r,'enterprise')||r.phone_e164||r.phone||r.contact_id||r.attempt_id||'Без названия';
-function resultsView(){
-  if(S.resultError)return '<div id="results-error" role="alert">'+empty('Не удалось загрузить результаты',
-    S.resultError+' Фильтры сброшены. Выгрузка недоступна до обновления данных.',
-    button('retry-results','Загрузить заново','refresh'))+'</div>';
-  const fields=publishedFields();
-  const head=tabs([['board','Воронка'],['list','Таблица и позиции'],['refusals','База отказов']],S.mode,'mode');
-  if(S.mode==='refusals')return head+panel('База отказов',S.refusals.length?table(['Контакт','Причина','Область','Время',''],
-    S.refusals.map((r,i)=>[esc(who(r)),esc(word(r.reason||r.kind)),esc(word(r.scope)),esc(date(r.occurred_at||r.created_at)),button('refusal','Разобрать','',i,'small')])):empty('В кампании нет отказов'));
-  const f=S.filters;
-  const filters=panel('Фильтры',`<form id="filters">${grid(input('Поиск','q',f.q,'search')+
-    select('Менеджер при звонке','manager_id',[['','Все менеджеры'],...S.tree.managers.map(m=>[m.id,m.name])],f.manager_id)+
-    select('Этап','stage',[['','Все этапы'],...S.c.blocks.funnel.stages],f.stage)+
-    input('ID запуска','run_id',f.run_id)+input('Статус связи','technical_status',f.technical_status,'search','list="line-states"')+
-    select('Статус отказа','refusal_status',[['','Любой'],['active','Активен'],['refused_non_target','Не подходит'],['refused_do_not_call','Больше не звонить']],f.refusal_status)+
-    input('Итог','business_outcome',f.business_outcome)+input('Следующее действие','next_action',f.next_action,'search','list="next-actions"')+
-    select('Срочность','urgent',[['','Любая'],['true','Срочно'],['false','Обычная']],f.urgent)+
-    select('Полнота','incomplete',[['','Любая'],['true','Неполные'],['false','Полные']],f.incomplete),'three')}
-    <datalist id="line-states">${options(['answered','no_answer','busy','failed','rejected','cancelled'].map(k=>[k,word(k)]))}</datalist>
-    <datalist id="next-actions">${options(actions)}</datalist>
-    <div class="actions"><button class="primary">Применить</button>${button('reset-filters','Сбросить')}</div></form>`,
-    'Выбрана кампания «'+S.c.name+'» менеджера «'+S.manager.name+'». Выгрузка учитывает все применённые фильтры.');
-  const resultBar=`<div class="row toolbar"><div><strong>Результатов: ${esc(S.rows.length)}</strong>
-    <p class="hint" id="snapshot-note">Оба формата сохранят показанную выборку. Для новых результатов нажмите «Обновить».</p>
-    <p id="unapplied-filters" hidden>Примените изменённые фильтры перед выгрузкой.</p></div><div class="actions">
-    ${button('export','CSV · ZIP','download','csv','small')}${button('export','JSON','download','json','small')}</div></div>`;
-  if(!S.rows.length)return head+filters+(S.c.published_version?resultBar:'')+empty(Object.keys(plainFilters()).length?'По этим условиям ничего нет':'В кампании пока нет результатов',
-    'Результаты появятся после обработки звонков.',Object.keys(plainFilters()).length?button('reset-filters','Сбросить фильтры'):'','board');
-  if(S.mode==='list'){
-    const common=Array.from(new Set(S.rows.flatMap(r=>Object.keys(r.fields||{})))).filter(key=>key!=='enterprise')
-      .map(key=>fields.find(f=>f.key===key)||{key});
-    const base=table(['Контакт','Запуск',...axes.map(k=>names[k]),...common.map(f=>f.label||f.key),''],S.rows.map((r,i)=>[esc(who(r)),esc(r.run_id),
-      ...axes.map(k=>stage(val(r,k))),...common.map(f=>fact(r.fields?.[f.key],r.attempt_id)),button('result','Открыть','',i,'small')]),'summary-grid');
-    const child=historicalTables(fields,S.rows).map(f=>{
-      const rows=S.rows.flatMap((r,i)=>list(r.tables?.[f.key]??val(r,f.key)??(f.key==='items'?r.items:undefined)).map(row=>[esc(who(r)),esc(row.item_id),...f.fields.map(c=>fact(row.fields?.[c.key]??row[c.key],r.attempt_id)),
-        button('result','Источник','',i,'small')]));
-      return panel(f.label||f.key,rows.length?table(['Контакт','ID позиции',...f.fields.map(c=>(c.label||c.key)+(c.unit?' · '+c.unit:'')),''],rows):empty('Нет позиций'));
-    });
-    return head+filters+resultBar+panel('Карточки',base)+child.join('');
-  }
-  const stages=Array.from(new Set([...S.c.blocks.funnel.stages,...S.rows.map(r=>val(r,'stage')||'Без этапа')]));
-  return head+filters+resultBar+`<div class="kanban">${stages.map(k=>{
-    const col=S.rows.filter(r=>(val(r,'stage')||'Без этапа')===k);
-    return `<section><div class="row"><h3>${esc(k)}</h3>${pill(col.length)}</div>${col.map(r=>
-      `<button class="ticket" type="button" data-act="result" data-id="${S.rows.indexOf(r)}"><strong>${esc(who(r))}</strong>
-       <span>${esc(word(val(r,'business_outcome')||'—'))}</span><span>${esc(word(val(r,'next_action')||'—'))}</span>
-       <div class="meta">${stage(val(r,'technical_status'))}${val(r,'refusal_status')&&val(r,'refusal_status')!=='active'?stage(val(r,'refusal_status')):''}${r.urgent?pill('Срочно','red'):''}${r.incomplete?pill('Неполно'):''}</div></button>`).join('')}</section>`;
-  }).join('')}</div>`;
-}
-function resultDetails(r,title){
-  const facts=Object.entries(r.fields||{}).map(([key,v])=>[esc(publishedFields().find(f=>f.key===key)?.label||key),fact(v,r.attempt_id)]);
-  const primary=facts.length?table(['Поле','Значение и источник'],facts):'';
-  dialog(title,primary+details(r)+(r.source_id&&r.attempt_id?button('fact-source','Проверить цитату','wave',JSON.stringify([r.attempt_id,r.source_id])):'')+(r.attempt_id?button('attempt','Открыть журнал','time',r.attempt_id,'primary'):
-    r.contact_id?button('contact-history','Найти звонки','time',r.contact_id):''));
-}
 function duration(ms){
   return ms==null?'—':Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0');
 }
@@ -1514,19 +1498,6 @@ async function trainingAction(act,id){
     }
   }
 }
-function journal(){
-  const modes=trainingEnabled()?tabs([['journal','Звонки'],['training','Тренировки']],S.tab,'journal-mode'):'';
-  if(trainingEnabled()&&S.tab==='training')return modes+trainingView();
-  return modes+(S.job?panel('Решение по заданию',details(S.job),'Событие очереди может существовать без попытки.',button('clear-job','Убрать','close','','small')):'')+
-    panel('Журнал звонков',S.attempts.length?table(['Контакт','Начало','Окончание','Статус','Материалы',''],S.attempts.map(a=>[esc(who(a)),
-      esc(date(a.started_at)),esc(date(a.ended_at)),stage(a.status),esc(recordingNames[a.recording_state]||'Материал недоступен'),`<div class="actions">${button('attempt','Открыть','',a.attempt_id,'small')}
-      ${S.selected.length===1&&S.selected[0].attempt_id!==a.attempt_id?button('compare','Сравнить','',a.attempt_id,'small'):''}</div>`])):
-      empty('Нет попыток','Здесь появятся записи, реплики и источники цифр.','','time'),
-      'Откройте одну попытку, затем выберите вторую для сравнения.',S.contact?button('all-calls','Все звонки'):'')+
-    `<div id="tracks" class="${S.selected.length===2?'compare':''}">${S.selected.map(trackView).join('')}</div>`;
-}
-
-
 const firstTab=page=>['dialogue','queue','board','journal'][page];
 async function loadPage() {
   if(!S.c)return;
@@ -1535,12 +1506,10 @@ async function loadPage() {
     S.docs=data.documents;S.c.knowledge_version=data.version;
   }
   if(S.page===1)await loadQueue();
-  if(S.page===2)await getResults();
-  if(S.page===3)S.attempts=(await api(campaign('/attempts')+(S.contact?'?contact_id='+enc(S.contact):''))).rows;
+  if(S.page===2&&S.mode!=='home')await getResults();
+  if(S.page===3)S.attempts=(await api(campaign('/attempts')+(S.contact!=null?'?contact_id='+enc(S.contact):''))).rows;
 }
-function closeTree(){
-  $('#sidebar').classList.remove('show'); $('.toggle').setAttribute('aria-expanded','false');
-}
+
 async function navigate(change) {
   const prior={...S};
   try{
@@ -1564,9 +1533,10 @@ async function reload(mid,cid,page=S.page,tab=firstTab(page)){
     const selected=cid||(!mid&&manager?.campaigns[0]?.id);
     const c=selected?await api('/campaigns/'+enc(selected)):null;
     if(c&&(c.id!==selected||c.manager_id!==manager.id))throw Error('Сервер вернул другую кампанию.');
+    if(!S.tree&&!query.has('screen')&&c){page=2;tab=firstTab(page);}
     Object.assign(S,{tree,manager,c,p:structuredClone(c?.profile||manager?.profile||{}),page,
       tab:c?tab:'profile',dirty:false,session:null,rental:null,rehearsal:false,trainings:[],history:[],docs:[],example:structuredClone(c?.sample||{}),
-      queue:null,run:'',checked:new Set(),filters:{},mode:'board',rows:[],resultSnapshot:null,resultError:null,refusals:[],attempts:[],selected:[],job:null,contact:null,importDraft:null});
+      queue:null,run:'',checked:new Set(),filters:{},mode:'home',uxDay:null,uxSearch:'',uxStatus:'',uxPage:0,uxRef:'',uxGoal:overviewGoals.get(c?.id)||'',uxMetric:0,uxDays:30,rows:[],resultSnapshot:null,resultError:null,refusals:[],attempts:[],selected:[],job:null,contact:null,importDraft:null});
     initPairs();
   });
 }
@@ -1577,7 +1547,7 @@ async function goPage(n) {
   if(!canLeave())return;
   if(!S.c)return reload(S.manager?.id,null,n);
   if(S.dirty)return reload(S.manager.id,S.c.id,n);
-  await navigate(()=>Object.assign(S,{page:n,tab:firstTab(n),selected:[],contact:null,job:null}));
+  await navigate(()=>Object.assign(S,{page:n,tab:firstTab(n),uxDay:null,uxPage:0,uxSearch:'',uxStatus:'',selected:[],contact:null,job:null}));
 }
 async function goTab(tab) {
   const switchEditor=['knowledge','simulate'].some(t=>t===S.tab||t===tab)||S.page===1;
@@ -1711,6 +1681,7 @@ function newField() {
   return {key:'',label:'',type:'string',required_before_call:false,ask_in_call:false,required_for_completion:false};
 }
 function editView(focusPath){
+  editorBeforeEdit(focusPath);
   markDirty(!S.c?'profile':S.tab==='knowledge'?'knowledge':'campaign');
   render();
   if(focusPath){
@@ -1772,9 +1743,8 @@ async function openAttempt(id,compare=false) {
 async function seeSource(aid,sid){
   const evidence=await api(campaign(`/attempts/${enc(aid)}/sources/${enc(sid)}`));
   if(evidence.campaign_id!==S.c.id||evidence.attempt_id!==aid)throw Error('Источник относится к другой попытке.');
-  const lines=evidence.utterance?[evidence.utterance]:list(evidence.utterances);
-  const links=lines.map(u=>button('show-quote','К реплике · '+duration(u.start_ms),'wave',JSON.stringify([aid,u.utterance_id]),'small'));
-  dialog('Источник · '+sid,'<div class="actions">'+links.join('')+button('attempt','Открыть попытку','time',aid)+'</div>'+details(evidence));
+  if(evidence.source_id!==sid)throw Error('Источник не соответствует выбранному значению.');
+  return uxCall(aid,evidence);
 }
 function changeData(input) {
   const {bind:path,kind,array,pair,index,column,contact}=input.dataset;
@@ -1841,11 +1811,20 @@ function changeData(input) {
     render();
   }
 }
-async function handle(act,id) {
+async function handle(act,id,b) {
+  if(b?.closest('.ux-menu'))modal.close();
+  if(b?.closest('#sidebar'))closeTree();
+  if(act.startsWith('ed-'))return editorAction(act,id,b);
+  if(act.startsWith('q-'))return queueAction(act,id,b);
+  if(act.startsWith('ux-'))return shellAction(act,id,b);
+  if(act==='iphone-example')return openPhoneExample();
+  if(act==='iphone-check')return phoneView?.refresh();
+  if(act==='iphone-start')return phoneView?.confirmCall();
+  if(act==='iphone-stop')return phoneView?.stop(id);
   if(act.startsWith('training-'))return trainingAction(act,id);
   switch(act){
     case 'journal-mode':return id==='training'?trainingPage():goPage(3);
-    case 'tree':$('.toggle').setAttribute('aria-expanded',String($('#sidebar').classList.toggle('show')));return;
+    case 'tree':$('#sidebar').showModal();for(const t of document.querySelectorAll('.toggle'))t.setAttribute('aria-expanded','true');return;
     case 'close':modal.close();return;
     case 'refresh':{
       if(!canLeave())return;
@@ -1856,7 +1835,7 @@ async function handle(act,id) {
         S.selected=records;
         render();return;
       }
-      if(S.c&&S.page===2){await getResults();render();return;}
+      if(S.c&&S.page===2){if(S.mode!=='home')await getResults();render();return;}
       if(S.c&&S.page===1&&!S.dirty&&S.tab!=='delivery'){await loadQueue();render();return;}
       await sameCampaign();return;
     }
@@ -1948,8 +1927,8 @@ async function handle(act,id) {
     case 'speak-answer':return previewVoice(S.history[id].assistant,S.history[id]);
     case 'clear-history':await revokePrices();updateRental(null);S.history=[];$('#conversation').replaceChildren();$('#recognized').replaceChildren();
       $('#dialogue-form').reset();releasePreview();$('#preview-audio').replaceChildren();return;
-    case 'import':return importBox();
-    case 'start':return startDialog();
+    case 'import':return qImportBox();
+    case 'start':return qStartDialog();
     case 'active-run':S.run=id;await loadQueue();S.tab='queue';return render();
     case 'pause':case 'resume':return pauseDialog(act);
     case 'cancel-slot':{
@@ -1966,18 +1945,22 @@ async function handle(act,id) {
     }
     case 'job':{
       const job=S.queue.jobs[id];
-      await navigate(()=>Object.assign(S,{page:3,job,contact:job.contact_id,selected:[]}));return;
+      await navigate(()=>Object.assign(S,{page:3,tab:'journal',uxPage:0,uxDay:null,uxStatus:'',uxSearch:'',job,contact:job.contact_id,selected:[]}));return;
     }
     case 'clear-job':S.job=null;return render();
-    case 'mode':S.mode=id;return render();
-    case 'retry-results':case 'reset-filters':await getResults({});return render();
-    case 'export':return download(id);
-    case 'result':return resultDetails(S.rows[id],'Карточка · '+who(S.rows[id]));
-    case 'refusal':return resultDetails(S.refusals[id],'Отказ · '+who(S.refusals[id]));
+    case 'mode':
+      if(id===S.mode)return;
+      if(id!=='home'&&(S.mode==='home'||S.resultError))await getResults();
+      S.mode=id;return render();
+    case 'retry-results':case 'reset-filters':if(modal.open)modal.close();await getResults({});return render();
+    case 'export':await download(id);modal.close();return;
+    case 'result':return uxResultDetails(S.rows[id],'Карточка · '+who(S.rows[id]));
+    case 'refusal':return uxResultDetails(S.refusals[id],'Отказ · '+who(S.refusals[id]));
     case 'contact-history':case 'all-calls':
       if(modal.open)modal.close();
-      return navigate(()=>Object.assign(S,{page:3,contact:act==='all-calls'?id:null,selected:[],job:null}));
-    case 'attempt':case 'compare':return openAttempt(id,act==='compare');
+      return navigate(()=>Object.assign(S,{page:3,contact:act==='contact-history'?id:null,uxPage:0,uxSearch:'',uxDay:null,uxStatus:'',tab:'journal',selected:[],job:null}));
+    case 'attempt':return uxCall(id);
+    case 'compare':return openAttempt(id,true);
     case 'unselect':S.selected.splice(Number(id),1);return render();
     case 'fact-source':return seeSource(...JSON.parse(id));
     case 'show-quote':{
@@ -2008,7 +1991,7 @@ async function handle(act,id) {
 document.addEventListener('click',e=>{
   const btn=e.target.closest('button[data-act]');
   if(btn?.dataset.act==='cancel-dialogue'){cancelTurn();return;}
-  if(btn)task(()=>handle(btn.dataset.act,btn.dataset.id));
+  if(btn)task(()=>handle(btn.dataset.act,btn.dataset.id,btn));
 });
 document.addEventListener('input',e=>{
   if(e.target.closest('#filters')){
@@ -2035,6 +2018,7 @@ document.addEventListener('change',e=>{
     if(el.id==='studio-wav'){el.value='';return transcribe(file);}
     if(file.size>3000000)throw Error('Файл больше 3 МБ. Разделите его на части.');
     const text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+    if(!el.isConnected||el.closest('dialog:not([open])'))return;
     if(el.id==='contact-file'){
       const form=$('#modal-form').elements;
       form.text.value=text;form.source.value=file.name.toLowerCase().endsWith('.tsv')?'paste':'csv';
@@ -2096,4 +2080,1156 @@ window.addEventListener('pagehide',()=>{
 window.addEventListener('beforeunload',event=>{
   if(S.dirty){event.preventDefault();event.returnValue='';}
 });
+const paths={
+plus:'M12 5v14M5 12h14',right:'m9 5 7 7-7 7',arrow:'M3 12h17m-6-6 6 6-6 6',down:'m6 9 6 6 6-6',switch:'m8 8 4-4 4 4m-8 8 4 4 4-4',menu:'M3 6h18M3 12h18M3 18h18',x:'M6 6l12 12M6 18 18 6',sun:'M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',moon:'M20 14A9 9 0 0 1 10 4a9 9 0 1 0 10 10Z',cube:'m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-5-17 9 5',help:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 4.5 2.6C12.4 12.2 12 13 12 14m0 3v.1',cal:'M3 7q0-2 2-2h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2zM3 10h18M7 3v4m10-4v4',phone:'M6 3H4Q2 3 3 8q2 11 14 13 4 .5 4-2v-3l-5-2-2 2q-4-2-6-6l2-2-2-5Z',off:'M3 3l18 18M6 6H3q1 14 15 15l1-2M14 4q6 0 6 6m-6-2q2 0 2 2',ok:'m4 12 5 5L20 6',done:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0m-13 0 3 3 5-6',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0m-9-5v5l3 2',ring:'M12 3a9 9 0 1 0 9 9h-9ZM15 2v7h7a8 8 0 0 0-7-7Z',duration:'M20 14a8 8 0 1 1-16 0 8 8 0 1 1 16 0M10 2h4m-2 12 3-4m3-2 2-2',wave:'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',filter:'M3 5h18M6 12h12m-9 7h6',search:'M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0m-2 6 5 5',export:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',doc:'M5 3h10l4 4v14H5zM9 11h6m-6 5h4M14 3v5h5',user:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21q0-7 8-7t8 7',warn:'M12 8v5m0 3v.1M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0',retry:'M3 4v6h6M3 10a9 9 0 1 1 1 7',chart:'M5 20V9m7 11V4m7 16v-7',edit:'M4 16 16 4q3-3 5 2L8 20l-5 1Z'}
+paths.pick=paths.phone+'M14 6l2 2 5-5';
+const ic=(k,cls='')=>k?`<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[k]}"/></svg>`:'';
+const btn=(a,t='',i='',css='btn',attr='')=>`<button type="button" class="${css}" data-act="${a}" ${attr}>${ic(i)}${t}</button>`;
+const ib=(a,t,i,css='iconbtn')=>btn(a,'',i,css,`title="${t}" aria-label="${t}"`);
+const opts=(list,x)=>list.map(([k,name])=>`<option value="${esc(k)}" ${String(k)===String(x)?'selected':''}>${esc(name)}</option>`).join('');
+const pair=(n,v)=>`<div class="pair"><dt>${n}</dt><dd>${v}</dd></div>`;
+const pad=n=>String(n).padStart(2,'0'),dur=s=>pad(Math.floor(s/60))+':'+pad(s%60),num=n=>n.toLocaleString('ru-RU'),pct=n=>num(+n.toFixed(1))+'%',pick=(v,l,arr,id)=>`<label class="pick">${ic('cal')}${arr.find(a=>a[0]==v)[1]}${ic('down')}<select id="${id}" aria-label="${l}">${opts(arr,v)}</select></label>`;
+const mark=`<svg width="30" height="28" viewBox="0 0 30 28" aria-hidden="true"><g fill="currentColor" transform="translate(6) skewX(-15)"><path d="M0 10h3.5v13H0zm5-5h3.5v19H5zm5-4h3.5v19H10zm5 5h3.5v18H15zm5 3h3.5v9H20z"/></g></svg>`;
+const brand=btn('ux-home',mark+'<b>AI</b><span class="slash">/</span>Management','','brand','aria-label="AI / Management · Обзор"');
+const logoPaths=['M1 3h4l5 8 5-8h4l-9 15Z','M10 1l8 16-8-4-8 4Z','M2 2h16v5H7v11H2Zm7 7h9v9H9Z','M1 10A9 9 0 0 0 19 10ZM1 8h18A9 8 0 0 0 1 8','M1 16 9 3h5L6 16Zm7 0 7-11 4 11Z','M2 2h6v16H2ZM10 2h8v8h-8Z','M1 5h12l6 10H7ZM8 2h11v9Z','M10 1 19 10 10 19 1 10ZM10 6 6 10l4 4 4-4Z'];
+const stamp=i=>`<span class="stamp"><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="${logoPaths[i%8]}"/></svg></span>`;
+function wave(){
+ let paths='';
+ for(let i=0;i<27;i++){
+ let d='';
+ for(let j=0;j<=360;j+=2){
+ let en=Math.sin(Math.PI*j/360)**1.7,t=i/26,y=55+en*(Math.sin(j/44+1.9+t*2.7)*31+Math.sin(j/21-3*t)*13+(t-.5)*34);
+ d+=(j?'L':'M')+j+' '+y.toFixed(2)}
+ paths+=`<path fill="none" stroke="var(--line)" stroke-width=".92" opacity="${.38+Math.abs(i-13)/22}" d="${d}"/>`}
+ return `<svg aria-hidden="true" viewBox="0 0 360 110" style="width:100%;margin:12px auto">${paths}</svg>`
+}
+const head=(name,acts='',hint='')=>`<div class="pagehead between"><div><h1>${name}</h1>${hint?'<p>'+hint+'</p>':''}</div><div class="actions">${acts}</div></div>`;
+const endCell=(v='')=>`<div class="cellact">${v}${ic('right','arrow')}</div>`;
+
+try{if(localStorage.getItem('agrobot.theme')==='light')document.documentElement.dataset.theme='light';}catch{}
+const uxNav=()=>['ИИ-менеджеры и кампании','Телефония и очередь','Результаты','Журнал звонков'].map((t,i)=>btn('page',t,'','',`data-id="${i}" ${S.page===i?'aria-current="page"':''}`)).join('');
+function renderHeader(){
+ const dark=document.documentElement.dataset.theme==='dark',name=esc(S.c?.name||S.manager?.name||'Выбрать кампанию');
+ const context=btn('tree',ic('cube','cube')+'<span class="ellipsis">'+name+'</span>'+ic('switch'),'','context toggle','aria-controls="sidebar" aria-expanded="false" aria-label="Выбрать кампанию. '+name+'"');
+ const state=S.tree.studio?.dial||S.tree.studio?.iphone?ic('phone')+'Телефония':ic('off')+'Набор выключен';
+ $('header').innerHTML=`<div class="mast flex">${brand}<span class="vline desktop"></span><div class="desktop">${context}</div><div class="flex navbar"><span class="badge">${['127.0.0.1','localhost','[::1]'].includes(location.hostname)?'Локально':'Студия'}</span><span class="flex muted sm desktop">${state}</span><span class="vline desktop"></span>${S.c?btn('ux-sim','Тест разговора','wave','btn small desktop demo-invite'):''}${ib('ux-theme',dark?'Светлая тема':'Тёмная тема',dark?'sun':'moon')}${ib('ux-help','О студии','help','iconbtn desktop')}${ib('ux-menu','Разделы','menu','mobile iconbtn')}</div></div><div class="mobile mobilebar">${context}<span class="muted state">${state}</span></div><nav id="nav" class="nav" aria-label="Разделы">${uxNav()}</nav>`;
+ $('meta[name=theme-color]').content=dark?'#090909':'#fafafa';
+}
+function closeTree(){
+ $('#sidebar').close();
+ for(const b of document.querySelectorAll('.toggle'))b.setAttribute('aria-expanded','false');
+}
+$('#sidebar').addEventListener('close',closeTree);
+function pauseDialogAudio(){for(const a of modal.querySelectorAll('audio'))a.pause();}
+modal.addEventListener('cancel',pauseDialogAudio);
+modal.addEventListener('beforetoggle',e=>{if(e.newState==='closed')pauseDialogAudio();});
+modal.addEventListener('close',()=>{if(!modal.open)pauseDialogAudio();});
+for(const d of [modal,$('#sidebar')])d.addEventListener('click',e=>{
+ if(e.target!==d)return;
+ const r=d.getBoundingClientRect();
+ if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();
+});
+async function shellAction(act,id,b){
+ switch(act){
+ case 'ux-theme':
+   document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark';
+   try{localStorage.setItem('agrobot.theme',document.documentElement.dataset.theme);}catch{}
+   renderHeader();$('[data-act=ux-theme]').focus({preventScroll:true});return;
+ case 'ux-tree-close':return closeTree();
+ case 'ux-home':
+   if(S.page!==2){await goPage(2);if(S.page!==2)return;}
+   S.mode='home';render();window.scrollTo(0,0);return;
+ case 'ux-sim':
+   if(!S.c)return;
+   if(S.page!==0)await goPage(0);
+   if(S.page===0)await goTab('simulate');return;
+ case 'ux-menu':case 'ux-help':
+   dialog(act==='ux-menu'?'Разделы':'AI / Management',`<div class="ux-menu">${uxNav()}${S.c?btn('ux-sim','Тест разговора','wave'):''}${btn('refresh','Обновить данные','arrow')}${btn('tree','Менеджеры и кампании','cube')}</div>`);return;
+ default:return uxAction(act,id,b);
+ }
+}
+
+
+// The five campaign views project the live draft. Mutations stay in handle(),
+// changeData(), save() and publish(). No draft is persisted by this view.
+const editorTabs = [
+  ['dialogue','Сценарий'], ['knowledge','База знаний'], ['schema','Поля карточки'],
+  ['funnel','Правила'], ['tools','REST API']
+];
+const edButton=(act,id,label,glyph='',css='btn small',extra='')=>
+  `<button type="button" class="${css}" data-act="${act}" data-id="${esc(id)}" ${extra}>${ic(glyph)}${esc(label)}</button>`;
+const edOpen=(id,label='Изменить',glyph='edit')=>edButton('ed-open',id,label,glyph);
+const edTitle=(title,aside='')=>`<div class="between ed-title"><h2>${esc(title)}</h2>${aside}</div>`;
+const edRow=(html,aside='')=>`<div class="ed-row"><div class="grow">${html}</div>${aside}</div>`;
+const edDisclosure=(title,html,key)=>`<details data-ed-details="${esc(key)}"><summary>${esc(title)}</summary><div class="stack ed-inset">${html}</div></details>`;
+const edTest=(css='btn wide')=>edButton('tab','simulate','Проверить правила','wave',css,S.c.published_version?'':'disabled');
+const edEntry=(path,label,type='text',rows=0)=>`<label class="field"><span>${esc(label)}</span>${
+  rows?`<textarea rows="${rows}" data-bind="${path}" data-kind="area">${esc(get(path))}</textarea>`:
+    `<input type="${type}" value="${esc(get(path))}" data-bind="${path}" data-kind="text" name="${path}">`}</label>`;
+function edScript(){
+  const p='c.blocks.dialogue.';
+  const subtitle=`<span class="muted sm ellipsis" title="${esc(S.c.name)}">${esc(S.c.name)}</span>`;
+  return edTitle(S.c.template==='agro'?'Диалог с поставщиком':'Сценарий разговора',subtitle)+
+    edEntry(p+'role','Роль')+edEntry(p+'goal','Цель разговора','area',2)+edEntry(p+'script','Сценарий','area',6)+
+    edDisclosure('Ветвления и возражения',
+      pairsView(p+'branches','Ветки разговора','Условие','Что сказать')+
+      pairsView(p+'objections','Возражения','Возражение','Ответ'),'branches');
+}
+function edSettings(){
+  const p='c.blocks.dialogue.';
+  const advanced=field('c.name','Название кампании')+
+    field(p+'knowledge_base','Справка для этой кампании','area')+
+    field(p+'collect','Вести диалог по полям карточки','check',[],S.c.template==='blank'?'disabled':'')+
+    '<p class="tip">В этом режиме менеджер задаёт вопросы по порядку полей. Поиск по справочникам доступен по разрешённым инструментам чтения.</p>'+
+    (S.c.template==='agro'?field(p+'source_id','Название источника цен в базе знаний','text',[],'required')+
+      '<p class="tip">Укажите точное название коммерческого CSV. После сохранения базы и публикации кампании откройте проверку правил и подтвердите прайс.</p>':'');
+  return edDisclosure('Настройки кампании',advanced,'settings');
+}
+function edKnowledgeRows(search=''){
+  const q=search.trim().toLocaleLowerCase('ru-RU');
+  return S.docs.map((doc,i)=>{
+    const text=String(doc.content||''), name=String(doc.id||'');
+    const line=text.split(/\r?\n/).find(s=>s.toLocaleLowerCase('ru-RU').includes(q));
+    if(q&&!name.toLocaleLowerCase('ru-RU').includes(q)&&line===undefined)return '';
+    return edRow(`<h3>${esc(name||'Без названия')}${doc.format?' · '+esc(doc.format.toUpperCase()):''}</h3>
+      <div class="tip ellipsis">${esc((line||text).slice(0,120))}</div>`,edOpen('docs.'+i,'Открыть','doc'));
+  }).join('')||`<p class="tip">${q?'Совпадений нет. Попробуйте другое слово.':'Добавьте первый источник или загрузите файл.'}</p>`;
+}
+function edKnowledge(){
+  return edTitle('База знаний',edButton('ed-open','upload','Добавить','plus'))+
+    '<p class="tip">Загрузите файл CSV, TXT, JSON или Markdown. В черновике поиск идёт по названиям и содержимому документов.</p>'+
+    `<label class="search ed-search">${ic('search')}<input type="search" aria-label="Поиск по документам черновика" id="ed-search" placeholder="Найти в документах"></label>
+    <div id="ed-hits">${edKnowledgeRows()}</div>`;
+}
+function edSchema(){
+  const path='c.blocks.schema.fields', fields=get(path);
+  const fieldRow=(f,p)=>edRow(`<strong>${esc(f.label||f.key||'Без названия')}</strong><p class="tip">${esc(word(f.type))}${f.required_for_completion?' · Обязательно':''}${f.required_before_call?' · До звонка':''}</p>`,edOpen(p));
+  const rows=fields.map((f,i)=>f.type!=='array<object>'?fieldRow(f,path+'.'+i):'').join('');
+  return edTitle('Поля карточки',edButton('add-field',path,'Добавить поле','plus'))+
+    `<div><h3>${S.c.template==='agro'?'Поставщик':'Контакт'} · 1:1</h3>
+      <p class="tip">Одна запись на контакт.</p>${rows||'<p class="tip">Полей пока нет.</p>'}</div>`+
+    fields.map((f,i)=>{
+      if(f.type!=='array<object>')return '';
+      const p=path+'.'+i;
+      return `<div><div class="between ed-title"><h3>${esc(f.label||f.key||'Таблица позиций')} · 1:N</h3>${edOpen(p,'Настроить')}</div>
+        <p class="tip">У каждой позиции свой item_id. Условия одной позиции не меняют соседние строки.</p>
+        ${list(f.fields).map((child,j)=>fieldRow(child,p+'.fields.'+j)).join('')}
+        <div class="ed-inset">${edButton('add-field',p+'.fields','Добавить колонку','plus')}</div></div>`;
+    }).join('');
+}
+function edFunnel(){
+  const f=S.c.blocks.funnel, labels=new Map(allFields().map(([k,v])=>[k,v.label||k]));
+  let n=0;
+  const rows=['rules','triggers'].map(group=>list(f[group]).map((r,i)=>{
+    const when=r.when||{},key=when.field, op=opNames[when.op]||word(when.op);
+    const value=when.op==='eq'?(' · '+(typeof when.value==='boolean'?(when.value?'Да':'Нет'):String(when.value??''))):'';
+    const target=group==='rules'?r.stage:word(r.next_action);
+    return edRow(`<h3>${++n}. ${esc(labels.get(key)||key)} · ${esc(op)}${esc(value)}</h3>
+      <p class="tip">${esc(target||'Не выбрано')}${r.rule_id?' · '+esc(r.rule_id):''}</p>`,edOpen('c.blocks.funnel.'+group+'.'+i));
+  }).join('')).join('');
+  return edTitle('Правила воронки',edButton('add-rule','rules','Добавить правило','plus'))+
+    '<p class="tip">Условия проверяются в указанном порядке. Переходы между этапами и отложенные действия настраиваются отдельно.</p>'+
+    `<div>${rows||'<p class="tip">Условия пока не заданы.</p>'}</div>
+    <div class="actions">${edOpen('stages','Настроить этапы')}${edTest('btn small')}</div>`;
+}
+function edTools(){
+  const tools=list(S.c.blocks.actions.tools);
+  return edTitle('REST-инструменты',edButton('add-tool','','Добавить API','plus'))+
+    '<p class="tip">Настройте чтение из справочника или запись во внешнюю систему. Указывайте только ссылку на секрет. Проверка настроек не отправляет запросов.</p>'+
+    '<div>'+tools.map((t,i)=>{
+      const knowledge=t.kind==='knowledge',stock=stockMode()&&S.c.stock_catalog_id&&t.id==='stock_read';
+      const title=knowledge?'Чтение справочника':t.id||word(t.skill)||'Новый инструмент';
+      const info=stock?'Локальный каталог · Только чтение':knowledge?t.lookup?.source_id||t.id:
+        t.url?[t.method,t.url].filter(Boolean).join(' · '):'Адрес REST API не настроен';
+      return edRow(`<h3>${esc(title)}</h3><div class="tip ellipsis">${esc(info)}</div>`,
+        `<div class="actions">${edOpen('c.blocks.actions.tools.'+i,stock?'Подробнее':'Изменить')}${edButton('tab','simulate','Проверка','wave','btn small',S.c.published_version?'':'disabled')}</div>`);
+    }).join('')+(tools.length?'':'<p class="tip">Нет подключённых инструментов.</p>')+'</div>';
+}
+
+// Extract the actual controls of one entry. Field type, lookup and permissions
+// are resolved by the original renderers each time the selected record changes.
+function edFragment(html){
+  const t=document.createElement('template');t.innerHTML=html;return t.content;
+}
+function edMore(){
+  if(S.tab==='dialogue')return edSettings();
+  if(S.tab==='knowledge'){
+    const original=edFragment(knowledgeView());
+    return edDisclosure('Проверить поиск по справочникам',
+      '<p class="tip">При сохранении обновляется весь список документов. Чтобы изменения вступили в силу, опубликуйте кампанию.</p>'+
+      [...original.children].slice(1).map(x=>x.outerHTML).join(''),'search');
+  }
+  if(S.tab==='funnel'){
+    const panels=edFragment(rulesView());
+    return edDisclosure('Отложенные действия и маршруты отказа',
+      edButton('add-rule','triggers','Добавить отложенное действие','plus')+(panels.lastElementChild?.outerHTML||''),'refusal');
+  }
+  if(S.tab==='tools')return '<div class="actions">'+edButton('add-knowledge-tool','','Подключить CSV','plus')+'</div>'+stockPanel();
+  return '';
+}
+function edRail(){
+  const c=S.c, test=!!c.published_version;
+  const prior=list(c.previous_versions).map(v=>edButton('restore-draft',v,'Версия '+v)).join('')+
+    (c.template==='agro'?edButton('restore-draft','agro-migration','Обновить старую схему Агро'):'');
+  return `<aside class="rail"><section class="box pad">${edTitle(S.manager.name,edButton('manager',S.manager.id,'Профиль','user','txtbtn'))}
+    ${wave()}<dl>${pair('Голос',esc(S.p.voice||'—'))+pair('Кампания',esc(c.name))+pair('Публикация',test?'Версия '+esc(c.published_version):'Ещё нет')}</dl>
+    <div class="line"></div><h3>Проверка без звонков</h3>
+    <p class="tip">${test?'Используется опубликованная версия '+esc(c.published_version)+'. Правки черновика не участвуют.':'Сначала опубликуйте сценарий. Звонков не будет.'}</p>
+    <div class="ed-inset">${edTest()}</div></section>
+    <div class="actions ed-shortcuts">${edButton('tree','','Кампании','cube','txtbtn')}<button type="button" class="txtbtn" data-act="page" data-id="1">Телефония и очередь ${ic('arrow')}</button></div>
+    ${edDisclosure('Версии и перенос',`<p class="tip">Версия профиля · ${esc(c.manager_version)}. Версия справочников · ${esc(c.knowledge_version)}</p>
+      <div class="actions">${edButton('reassign','','Сменить менеджера','user')}</div>`+
+      (prior?`<p class="tip">Выбор версии создаст черновик с прежними настройками и справочниками. Текущие разговоры сохраняются. Для применения потребуется публикация.</p><div class="actions">${prior}</div>`:''),'versions')}
+    </aside>`;
+}
+let edSheet=null,edPending=null;
+const edSnapshot=()=>({campaign:S.c,tab:S.tab,dirty:S.dirty,
+  saved:structuredClone({blocks:S.c.blocks,docs:S.docs,pairs:S.pairs})});
+function edSelect(id,source,prior=edSnapshot()){
+  edSheet={...prior,id,record:get(id),opener:source?.dataset?.act,openerId:source?.dataset?.id,
+    filter:$('#ed-search')?.value||'',returnY:window.scrollY};
+}
+function edCurrent(){
+  return !!(edSheet&&S.page===0&&edSheet.campaign===S.c&&edSheet.tab===S.tab);
+}
+function edEditRecord(id){
+  if(id==='upload')return ['Добавить документ',
+    '<p class="tip">Загрузите файл в UTF-8 размером до 3 МБ или создайте документ вручную. Сохраните изменения в черновике.</p>'+
+    '<label class="field"><span>Файл TXT, Markdown, CSV или JSON</span><input type="file" id="file-doc" accept=".txt,.md,.csv,.json"></label>'+
+    edButton('add-doc','','Ввести текст вручную','plus')];
+  if(id==='stages')return ['Этапы воронки',edFragment(rulesView()).firstElementChild.outerHTML];
+  if(!get(id)||get(id)!==edSheet.record)return null;
+  let entry,heading;
+  if(id.startsWith('docs.')){
+    heading='Документ кампании';
+    entry=edFragment(knowledgeView()).querySelectorAll('article.entry')[Number(id.split('.').at(-1))];
+  }else if(id.startsWith('c.blocks.actions.tools.')){
+    heading='Инструмент кампании';
+    entry=edFragment(toolsView()).querySelectorAll('article.entry')[Number(id.split('.').at(-1))];
+  }else{
+    const schema=id.startsWith('c.blocks.schema.fields.');
+    heading=schema?'Поле карточки':'Правило воронки';
+    const nodes=edFragment(schema?schemaFields('c.blocks.schema.fields'):rulesView());
+    entry=[...nodes.querySelectorAll('[data-bind]')].find(x=>x.dataset.bind===id+(schema?'.label':'.rule_id'))?.closest('article.entry');
+  }
+  return entry?[heading,entry.outerHTML]:null;
+}
+function edSheetView(){
+  if(!edCurrent()){edSheet=null;return '';}
+  const entry=edEditRecord(edSheet.id);
+  if(!entry){edSheet=null;return '';}
+  const [title,controls]=entry;
+  return `<dialog id="ed-detail" class="side" aria-labelledby="ed-detail-title">
+    <div class="modalhead between"><h2 id="ed-detail-title">${esc(title)}</h2>
+      ${edButton('ed-cancel','','','x','iconbtn','aria-label="Закрыть"')}</div>
+    <div class="body"><p id="ed-error" class="danger sm" role="alert"></p><div id="ed-form" class="stack">${controls}</div>
+    <div class="modalfoot">${edButton('ed-cancel','','Отмена','','btn')}${edSheet.id==='upload'?'':edButton('ed-apply','','Применить','','btn main')}</div></div></dialog>`;
+}
+function editorPage(){
+  const published=S.c.published_version;
+  const status=S.tab==='knowledge'?'База знаний '+S.c.knowledge_version:'Черновик '+S.c.version;
+  const views={dialogue:edScript,knowledge:edKnowledge,schema:edSchema,funnel:edFunnel,tools:edTools};
+  const main=S.tab==='simulate'?
+    `<div class="stack legacy">${simulateView()}</div>`:
+    `<div class="split"><div class="ed-primary"><div class="box pad stack">${(views[S.tab]||edScript)()}</div>${edMore()}</div>${edRail()}</div>`;
+  return `<div class="pagehead between"><div><h1>ИИ-менеджеры и кампании</h1></div>
+    <div class="actions">${edButton('save','','Сохранить черновик','','btn',S.dirty?'':'disabled')}${edButton('publish','','Проверить изменения','','btn main')}</div></div>
+    <section class="ed"><div class="between ed-nav"><div class="tabs">${editorTabs.map(([key,label])=>edButton('tab',key,label,'','',`aria-pressed="${S.tab===key}"`)).join('')}</div>
+    <span class="muted sm" id="ed-status" role="status">${S.dirty?'Не сохранено':esc(S.tab==='simulate'?'Публикация '+(published||'—'):status)}</span></div>
+    ${main}${edSheetView()}</section>`;
+}
+function editorTrackDirty(){
+  const flag=$('#ed-status');
+  if(flag&&S.dirty){
+    flag.textContent='Не сохранено';
+    const b=root.querySelector('[data-act=save]');
+    if(b)b.disabled=false;
+  }
+}
+function edFinish(discard){
+  if(!edCurrent())return;
+  const old=edSheet;
+  edSheet=null;
+  if(discard&&old.id!=='upload'){
+    Object.assign(S.c,{blocks:old.saved.blocks});
+    Object.assign(S,{docs:old.saved.docs,pairs:old.saved.pairs,dirty:old.dirty});
+  }
+  $('#ed-detail')?.close();render();
+  if(old.filter&&$('#ed-search')){
+    $('#ed-search').value=old.filter;$('#ed-hits').innerHTML=edKnowledgeRows(old.filter);
+  }
+  window.scrollTo(0,old.returnY);
+  const target=[...root.querySelectorAll('button[data-act]')].find(b=>b.dataset.act===old.opener&&b.dataset.id===old.openerId);
+  (target||root.querySelector('[aria-pressed=true]'))?.focus({preventScroll:true});
+}
+async function editorAction(act,id,b){
+  if(S.page!==0||!S.c)return;
+  if(act==='ed-open'){
+    b||=[...root.querySelectorAll('button[data-act=ed-open]')].find(x=>x.dataset.id===id);
+    edSelect(id,b);render();return;
+  }
+  if(act==='ed-cancel'){edFinish(true);return;}
+  if(act==='ed-apply'){
+    const invalid=$('#ed-detail')?.querySelector('[data-bind]:invalid,[data-pair]:invalid');
+    if(invalid){invalid.reportValidity();return;}
+    edFinish(false);
+  }
+}
+function editorBeforeEdit(path){
+  if(S.page!==0||!S.c)return;
+  if(!path&&edCurrent()&&edSheet.id==='upload'&&S.docs.length>edSheet.saved.docs.length)
+    path='docs.'+(S.docs.length-1)+'.id';
+  if(path&&(!edCurrent()||edSheet.id==='upload')){
+    const prior=edPending?.campaign===S.c?edPending:edCurrent()?edSheet:null;
+    const id=path.slice(0,path.lastIndexOf('.'));
+    if(prior){
+      const source=prior.source?.dataset.act==='add-doc'||prior.id==='upload'?root.querySelector('[data-act=ed-open][data-id=upload]'):prior.source;
+      edSelect(id,source,prior);
+    }else if(id.startsWith('docs.')){
+      const snap=edSnapshot();
+      snap.saved.docs.pop();
+      edSelect(id,null,snap);
+    }
+  }
+  edPending=null;
+}
+function editorAfterRender(){
+  const q=$('#ed-search');
+  if(q)q.addEventListener('input',()=>{$('#ed-hits').innerHTML=edKnowledgeRows(q.value);});
+  const sheet=$('#ed-detail');
+  if(sheet&&edCurrent()){
+    sheet.addEventListener('cancel',e=>{e.preventDefault();edFinish(true);});
+    sheet.showModal();
+  }
+  for(const node of root.querySelectorAll('[data-ed-details]')){
+    const current=S.c;
+    node.open=edSections.get(current)?.has(node.dataset.edDetails)||false;
+    node.addEventListener('toggle',()=>{
+      if(!node.isConnected)return;
+      if(!edSections.has(current))edSections.set(current,new Set());
+      const shown=edSections.get(current);
+      if(node.open)shown.add(node.dataset.edDetails);else shown.delete(node.dataset.edDetails);
+    });
+  }
+}
+const edSections=new WeakMap();
+document.addEventListener('click',e=>{
+  if(S.page!==0||!S.c||busy)return;
+  const b=e.target.closest('.ed button[data-act]');
+  if(!b)return;
+  if(['add-field','add-rule','add-doc','add-tool','add-knowledge-tool'].includes(b.dataset.act)&&(!edCurrent()||edSheet.id==='upload')){
+    edPending={...edSnapshot(),source:b};
+    setTimeout(()=>{if(edPending?.source===b)edPending=null;},0);
+  }
+},true);
+root.addEventListener('invalid',e=>{
+  if(S.page!==0)return;
+  for(let n=e.target.closest('details');n;n=n.parentElement.closest('details'))n.open=true;
+},true);
+
+
+
+// Telephony is a view of the existing campaign, queue and command contracts.
+// A local filter never changes the contact ids sent to the dispatcher.
+const qBtn=(act,title,glyph='',css='btn',id='',attrs='')=>
+  btn(act,title,glyph,css,`data-id="${esc(id)}" ${attrs}`);
+const qField=(label,content,cls='')=>`<label class="field ${cls}"><span>${esc(label)}</span>${content}</label>`;
+const qInput=(label,name,value='',type='text',attrs='')=>qField(label,`<input type="${type}" name="${esc(name)}" value="${esc(value)}" ${attrs}>`);
+const qSelect=(label,name,choices,value,attrs='')=>qField(label,`<select name="${esc(name)}" ${attrs}>${opts(choices,value)}</select>`);
+const qContacts=()=>list(S.queue?.contacts);
+const qSelected=()=>qContacts().filter(c=>!c.blocked&&S.checked.has(c.contact_id));
+const qNoDial=()=>S.tree.studio?.dial===true?'Внешний набор доступен':'Внешний набор выключен';
+const qLabels=new Map([
+  ['run_start','Начало запуска'],['run_end','Окончание запуска'],['due_at','Срок задания'],
+  ['busy_minutes','Повтор при занятости'],['no_answer_minutes','Повтор при недозвоне'],
+  ['recheck_pending','Повторная проверка'],['agreement_mismatch','Нужно уточнить договорённость'],
+  ['agreement_deadline','Срок договорённости'],['window_end','Конец рабочего окна'],
+  ['promised_at','Обещанный звонок'],['promised_at outside window','Обещанное время за пределами рабочего окна'],
+  ['released_at','Освобождение номера'],['hold_until','Окончание блокировки'],['ended_at','Конец звонка'],
+  ['cross_campaign_ended_at','Звонок другой кампании'],['lateness_minutes','Допуск опоздания'],
+  ['forbidden','Запрет звонка'],['timezone','Часовой пояс'],['finished','Завершено'],
+  ['dialog_plan','План разговора'],['conflict_at','Конфликт расписания']
+]);
+const qWord=value=>qLabels.get(value)??word(value);
+function queuePage(){
+  const view=S.tab==='limits'?'delivery':S.tab;
+  const actions=view==='contacts'?qBtn('q-import','Импорт CSV','plus','btn main'):view==='delivery'?''
+    :qBtn('q-import','Импорт CSV','doc')+qBtn('q-contacts','Новый запуск','plus','btn main');
+  const nav=[['queue','Очередь'],['contacts','Контакты'],['delivery','Телефония']];
+  const body=S.tab==='limits'?qLimits():view==='delivery'?qDelivery():view==='contacts'?qContactPane():qJobPane();
+  return `<div class="pagehead between"><div><h1>Телефония и очередь</h1></div><div class="actions">${actions}</div></div>
+    <div class="q-main"><div class="tabs">${nav.map(([key,title])=>qBtn('tab',title,'','',key,
+      'aria-pressed="'+(key===view)+'"')).join('')}</div>${body}</div>`;
+}
+function qPersonFor(job){
+  return qContacts().find(c=>c.contact_id===job.contact_id);
+}
+function qStampDate(value){
+  if(!value)return '—';
+  try{
+    return new Intl.DateTimeFormat('ru-RU',{timeZone:zone(),day:'numeric',month:'long',hour:'2-digit',
+      minute:'2-digit'}).format(new Date(value));
+  }catch{return date(value);}
+}
+function qJobPane(){
+  const q=S.queue,jobs=list(q.jobs),runs=list(q.runs),pauses=list(q.pauses);
+  const whose=S.tree.managers.find(m=>m.id===q.manager_id);
+  const refresh=qBtn('refresh','Обновить','retry','txtbtn');
+  if(!q.run_id)return empty('Нет заданий','Выберите контакты или добавьте их из CSV, чтобы запланировать запуск.',
+    qBtn('q-contacts','К контактам','user')+refresh,'clock');
+  const index=runs.findIndex(r=>r.run_id===q.run_id);
+  const choice=runs.map((r,i)=>[r.run_id,'Запуск №'+(runs.length-i)+' · '+qWord(r.state)+' · '+r.run_id]);
+  const paused=pauses.length>0||q.state==='paused';
+  const lines=jobs.map((j,i)=>{
+    const contact=qPersonFor(j);
+    const reason=qWord(j.reason||j.basis||'—');
+    const due=j.dial_not_before?qStampDate(j.dial_not_before):j.state==='waiting'?'Нужна сверка':'—';
+    const name=contact?.enterprise||contact?.phone||j.contact_id;
+    return `<tr data-open="q-job" data-q-index="${i}"><td>${qBtn('q-job',stamp(i%8)+esc(name),'','company',i)}</td>
+      <td class="extra">${esc(reason)}</td>
+      <td class="info"><span class="time" title="${esc(date(j.dial_not_before))}">${esc(due)}</span><span class="mobile">${esc(reason)}</span></td>
+      <td><span class="state">${ic('clock',paused?'sub':'accent')}${esc(word(j.state))}</span></td>
+      <td><div class="cellact"><span class="desktop">Подробнее</span>${ic('right','arrow')}</div></td></tr>`;
+  }).join('');
+  const queue=jobs.length?`<div class="box table"><table><thead><tr><th>Предприятие</th><th class="extra">Причина</th>
+    <th class="info">Набор не ранее</th><th>Статус</th><th></th></tr></thead><tbody>${lines}</tbody></table></div>`
+    :empty('В очереди нет заданий','Выберите другой запуск или откройте журнал звонков.',qBtn('page','Журнал звонков','doc','btn',3));
+  return `<div class="q-head between"><div class="actions"><label class="q-selector" title="${esc(q.run_id)}">
+      ${ic('clock')}<b>Запуск №${runs.length-index}</b>${ic('down')}<select id="run-picker" name="run" aria-label="Сменить запуск">${opts(choice,q.run_id)}</select></label>
+      <span class="sm muted">${jobs.length} заданий · ${esc(qWord(q.state))}</span></div>
+      <div class="actions">${paused?qBtn('resume','Возобновить','retry'):qBtn('pause','Приостановить','clock')}</div></div>
+    ${pauses.length?`<div class="note q-pauses">Приостановлено · ${pauses.map(p=>esc(word(p))).join(', ')}</div>`:''}
+    ${queue}<div class="q-meta between"><span>${esc(whose?.name||q.manager_id||'—')} · ${esc(zone())}</span>
+      <span class="state">${ic('off')}${esc(qNoDial())}</span></div>
+    ${promisePanel(q)}
+    <div class="q-meta between"><span>Контакты · ${qContacts().length} &nbsp; Задания · ${jobs.length} &nbsp; Обещания под риском · ${esc(q.at_risk??'—')}</span>
+      <div class="actions">${paused?qBtn('pause','Приостановить в другой области','','txtbtn'):''}${refresh}</div></div>`;
+}
+function qJobInfo(id) {
+  const q=S.queue,job=q.jobs[id];
+  if(!job)throw Error('Задание недоступно. Обновите очередь.');
+  const c=qPersonFor(job), cancel=cancellation(job), slot=list(q.promises).find(p=>p.job_id===job.job_id);
+  const values=[
+    ['Телефон',c?.phone],['Статус',word(job.state)],['Состояние линии',word(job.line_status||'Нет попытки')],
+    ['Причина',qWord(job.reason||job.basis)],['Основание',qWord(job.basis)],['Ограничение',qWord(job.limiter)],['Срок задания',date(job.due_at)],
+    ['Последняя проверка',date(job.checked_at)],['Следующая проверка',date(job.next_check_at)],
+    ['Набор не ранее',job.dial_not_before?date(job.dial_not_before):job.state==='waiting'?'Срок неизвестен · нужна сверка':'—'],
+    ['Следующее действие',word(job.next_action)],
+    ...(slot?[['Обещанный звонок',date(slot.due_at)],['Крайний срок',date(slot.deadline)],
+      ['Защита мощности',slot.protected?'Защищена':'Не зарезервирована'],['Риск',slot.at_risk?'Под риском':'Не выявлен']]:[])];
+  dialog(c?.enterprise||c?.phone||'Задание',
+    `<dl>${values.map(([k,v])=>pair(k,esc(v??'—'))).join('')}</dl>
+    <details class="q-details"><summary>Журнал решений и допуск</summary>${details(job.admissions)}</details>
+    <div class="q-space actions">${qBtn('q-history','Разобрать','doc','btn',id)}
+    ${cancel?qBtn('q-cancel-slot',cancel==='cancel_slot'?'Отменить слот':'Отменить задание','','btn danger',id):''}</div>`,'',null,'side');
+}
+function qVisible(){
+  const term=($('#q-find')?.value||'').trim().toLocaleLowerCase('ru-RU');
+  return qContacts().filter(c=>[c.enterprise,c.phone].join(' ').toLocaleLowerCase('ru-RU').includes(term));
+}
+function qContactRows(){
+  const rows=qVisible(), enabled=rows.filter(c=>!c.blocked), filtered=!!$('#q-find')?.value.trim();
+  if(!rows.length)return empty('Контакты не найдены','Проверьте название или номер телефона.',qBtn('q-clear','Очистить поиск'));
+  const all=enabled.every(c=>S.checked.has(c.contact_id));
+  const indices=new Map(qContacts().map((c,i)=>[c.contact_id,i]));
+  return `<div class="box rowlist">
+    <label class="sm muted"><input type="checkbox" id="${filtered?'q-all-filter':'check-all'}" ${!enabled.length?'disabled':all?'checked':''}>
+      Выбрать доступные${filtered?' из найденных':''} · ${enabled.length}</label>
+    ${rows.map(c=>{
+      const idx=indices.get(c.contact_id), label=c.enterprise||'Без названия';
+      const reason=c.active_run_id?qBtn('active-run','В работе','','q-link',c.active_run_id,'title="Открыть активный запуск"'):c.blocked?'Запрет звонка':'';
+      return `<div class="contact q-contact-row"><input id="q-person-${idx}" aria-label="Выбрать ${esc(c.phone)}" type="checkbox" data-contact="${esc(c.contact_id)}"
+        ${c.blocked?'disabled':S.checked.has(c.contact_id)?'checked':''}>
+        <label for="q-person-${idx}" class="company grow flex">${stamp(idx%8)}<span>${esc(label)}<span class="q-tel time">${esc(c.phone)}</span></span></label>
+        ${reason?`<span class="muted xs">${reason}</span>`:''}
+        ${qBtn('q-person',ic('right'),'','q-person-info',idx,'aria-label="Сведения о контакте '+esc(label)+'"')}</div>`;
+    }).join('')}</div>`;
+}
+function qSummary(){
+  const selected=qSelected(), total=qContacts().length, published=S.c.published_version, cfg=S.c.blocks.delivery;
+  const m=S.tree.managers.find(v=>v.id===S.c.published_manager_id);
+  const who=published?(m?.name||S.c.published_manager_id||'—'):S.manager.name;
+  const act=published?qBtn('q-start','Настроить запуск '+ic('arrow'),'','btn main wide','',selected.length?'':'disabled')
+    :qBtn('page','К публикации','','btn main wide',0);
+  return `<section class="box pad q-card"><h2>Новый запуск</h2><dl>${pair('Выбрано',selected.length+' из '+total)}
+    ${pair('Менеджер',esc(who))}${pair('Версия',published?'Публикация '+esc(published):'Не опубликовано')}
+    ${pair('Номер в настройках',esc(cfg.did||'—'))}
+    ${pair('Рабочее окно',esc(cfg.window_start)+' – '+esc(cfg.window_end)+'<br>'+esc(cfg.timezone))}</dl>
+    <p class="tip">${!published?'Для запуска опубликуйте сценарий.':selected.length?'Запуск использует опубликованные настройки.':'Выберите хотя бы один доступный контакт.'}</p>${act}</section>
+    <div class="mobile mobi-summary"><div class="sm"><b>Выбрано ${selected.length}</b><p class="xs">${published?'из '+total:'Не опубликовано'}</p></div>${act}</div>`;
+}
+function qContactPane(){
+  const contacts=qContacts();
+  if(!contacts.length)return empty('Контактов пока нет','Загрузите файл или вставьте таблицу.',qBtn('q-import','Добавить контакты','plus'),'user');
+  return `<div class="split q-grid"><div class="q-list"><div class="between q-head"><h2>Контакты <span class="count">${contacts.length}</span></h2>
+    <label class="search">${ic('search')}<input type="search" id="q-find" placeholder="Поиск по базе" aria-label="Поиск контактов"></label></div>
+    <div id="q-list"></div></div><div id="q-summary"></div></div>`;
+}
+function qSelectionChanged(){
+  const shown=qVisible().filter(c=>!c.blocked), checked=shown.filter(c=>S.checked.has(c.contact_id)).length;
+  const all=$('#q-all-filter')||$('#check-all');
+  if(all){all.indeterminate=checked>0&&checked<shown.length;all.checked=shown.length>0&&shown.length===checked;}
+  const summary=$('#q-summary');
+  if(summary)summary.innerHTML=qSummary();
+}
+function queueAfterRender(){
+  if(S.page!==1||!S.c)return;
+  const input=$('#q-find'), rows=$('#q-list');
+  if(input&&rows){
+    const show=()=>{rows.innerHTML=qContactRows();qSelectionChanged();};
+    input.oninput=show;
+    rows.onchange=e=>{
+      if(e.target.id==='q-all-filter'||e.target.id==='check-all'){
+        for(const c of qVisible())if(!c.blocked){
+          if(e.target.checked)S.checked.add(c.contact_id);else S.checked.delete(c.contact_id);
+        }
+        for(const item of rows.querySelectorAll('[data-contact]:enabled'))item.checked=e.target.checked;
+      }
+      // Individual selections were already applied by changeData on input.
+      qSelectionChanged();
+    };
+    show();
+  }
+  for(const row of root.querySelectorAll('tr[data-q-index]')){
+    row.onclick=e=>{
+      if(e.target.closest('button'))return;
+      e.stopPropagation();
+      row.querySelector('button').click();
+    };
+  }
+}
+
+function qDelivery(){
+  const cfg=S.c.blocks.delivery, path='c.blocks.delivery.';
+  const bind=(key,type)=>`data-bind="${path+key}" data-kind="${type}" required`;
+  const number=(key,label)=>qInput(label,path+key,cfg[key],'number',bind(key,'number')+' min="1" step="1"');
+  const time=(key,label)=>qInput(label,path+key,cfg[key],'time',bind(key,'time'));
+  const choices=(key,label,prompt,values)=>qSelect(label,path+key,
+    [['',prompt],...values.map(v=>[v,v])],cfg[key],bind(key,'select'));
+  const weekdays=['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
+  const dialogue=!!S.tree.studio?.llm;
+  const help=!S.c.published_version?'Опубликуйте кампанию, чтобы проверить её правила.':dialogue?
+    'Проверьте диалог по сценарию кампании и посмотрите, какие данные попадают в карточку.':
+    'Модель диалога не подключена. Доступна проверка правил на полях карточки.';
+  return `<div class="split q-grid"><section class="box pad stack"><h2>Параметры обзвона</h2>
+    <div id="q-config" class="formgrid">
+      ${choices('line_id','Профиль ОАТС','Выберите линию',S.tree.lines)}
+      ${choices('did','Исходящий номер','Выберите номер',S.p.dids.filter(x=>S.tree.dids.includes(x)))}
+      <div class="span">${qInput('Часовой пояс кампании',path+'timezone',cfg.timezone,'text',bind('timezone','text'))}</div>
+      ${time('window_start','Звонить с')}${time('window_end','До')}
+      ${number('limit','Одновременных звонков')}${number('attempt_limit','Максимум попыток')}
+      ${number('busy_minutes','Если занято, повтор через (мин)')}${number('no_answer_minutes','Нет ответа, повтор через (мин)')}
+    </div><p class="tip">Изменения вступят в силу после публикации. Часовой пояс контакта имеет приоритет.</p>
+    <div class="actions">${qBtn('save','Сохранить параметры','','btn main')}${qBtn('publish','Опубликовать')}
+      <span id="dirty" class="dirty" ${S.dirty?'':'hidden'}>Не сохранено</span></div>
+    <details class="q-details"><summary>Дни недели, вечер и приоритет</summary>
+      <div class="actions q-space">${weekdays.map((day,i)=>`<label class="flex">
+        <input type="checkbox" data-array="${path}days" value="${i+1}" ${cfg.days.includes(i+1)?'checked':''}> ${day}</label>`).join('')}</div>
+      <div class="formgrid q-space">${time('evening_start','Начало вечера')}${number('weight','Вес в очереди')}</div>
+    </details></section>
+    <aside class="box pad stack"><h2>Тестовый канал</h2><p class="state sm">${ic('off')}${esc(qNoDial())}</p>
+      <p>${help}</p>
+      <div>${qBtn('q-test',dialogue?'Проверить разговор':'Проверить правила','wave','btn','',S.c.published_version?'':'disabled')}</div>
+      <p class="tip">Проверка использует опубликованную версию кампании и не создаёт звонков.</p>
+      <div>${qBtn('tab','Лимиты и время','clock','btn','limits')}</div>
+    </aside></div>`;
+}
+function qLimits(){
+  const q=S.queue;
+  return `<div class="stack"><div class="between"><h2>Лимиты и время</h2><div class="actions">
+    ${qBtn('refresh','Обновить','retry')}${qBtn('tab','К параметрам','','btn','delivery')}</div></div>
+    ${panel('Загрузка ресурсов',q.resources.length?table(['Ресурс','Занято','Защищено','Предел','Версия',''],q.resources.map((r,i)=>
+      [esc(word(r.kind||r.resource_key)),esc(r.used),esc(r.protected??'—'),esc(r.limit??'Не задан'),esc(r.version),
+        qBtn('limit','Изменить','','btn',i)])):empty('Ресурсы не назначены'))}
+    ${panel('Общие интервалы',`<form id="timing" class="stack"><div class="formgrid">${schedule.map(([k,l])=>
+      qInput(l,k,q.time.values[k],'number',`required min="${['pause_minutes','cross_campaign_minutes'].includes(k)?0:1}" step="1"`)).join('')}</div>
+      <p id="heartbeat" class="tip" ${q.time.values.stale_seconds>10?'hidden':''}>Проверка не реже, чем раз в 10 секунд, может вызвать лишние сверки активности.</p>
+      <div><button class="btn main" type="submit">Сохранить интервалы</button></div></form>`,
+      'Действуют для всех кампаний этого владельца. Изменения не создают звонков.')}</div>`;
+}
+function qPersonInfo(id){
+  const c=qContacts()[id];
+  if(!c)throw Error('Контакт недоступен. Обновите список.');
+  dialog(c.enterprise||'Сведения о контакте',`<div class="stack">
+    <dl>${pair('Телефон',esc(c.phone))}${pair('Часовой пояс',esc(c.timezone||'По кампании'))}
+    ${pair('Ограничение',c.active_run_id?'В работе':c.blocked?'Запрет звонка':'—')}</dl>
+    ${c.fields&&Object.keys(c.fields).length?details(c.fields):''}
+    <div class="actions">${c.active_run_id?qBtn('q-active','Открыть активный запуск','clock','btn',c.active_run_id):''}
+    ${qBtn('q-conversations','Журнал звонков','doc','btn',c.contact_id)}</div></div>`,'',null,'side');
+}
+
+
+// Read only the header to suggest a mapping. The server validates every row,
+// assigns duplicate/error status and issues the id required for confirmation.
+function qColumns(text,source){
+  const delimiter=source==='paste'?'\t':',',columns=[];
+  let quoted=false,current='';
+  for(let i=text.charCodeAt(0)===0xfeff?1:0;i<text.length;i++){
+    const c=text[i];
+    if(c==='"'){
+      if(quoted&&text[i+1]==='"'){current+='"';i++;}else quoted=!quoted;
+    }else if(!quoted&&(c==='\n'||c==='\r'))break;
+    else if(!quoted&&c===delimiter){columns.push(current);current='';}
+    else current+=c;
+  }
+  columns.push(current);
+  return columns.filter(c=>c.trim());
+}
+function qBack(title,fn){
+  const back=$('#modal-form footer [data-act="close"]')||$('#modal-form .modalfoot [data-act="close"]');
+  if(!back)return;
+  back.textContent=title;
+  back.onclick=e=>{e.preventDefault();e.stopPropagation();task(fn);};
+}
+function qImportBox(){
+  const initial=S.importDraft||{};
+  const extras=(S.c.published_version?S.c.published_fields:S.c.blocks.schema.fields)
+    .filter(f=>!['phone','enterprise','timezone'].includes(f.key)&&f.type!=='array<object>');
+  dialog('Импорт контактов',`<div class="stack">
+    ${qField('Файл CSV или TSV · UTF-8','<input type="file" id="contact-file" accept=".csv,.tsv,.txt">')}
+    <div class="between"><h3>Или вставьте таблицу</h3></div>
+    <label class="field"><textarea aria-label="Контакты" name="text" rows="7" id="q-raw" required placeholder="Предприятие,Телефон">${esc(initial.text)}</textarea></label>
+    <p class="tip">Первая строка — заголовки. Используйте запятые в CSV и табуляцию во вставленной таблице. Проверим номера и покажем дубли перед импортом.</p>
+    <details class="q-details"><summary>Формат и названия колонок</summary>
+      <div class="formgrid q-space">
+        ${qSelect('Источник','source',[['csv','CSV'],['paste','Вставка таблицы']],initial.source||'csv')}
+        ${qInput('Телефон','phone',initial.phone,'text','placeholder="Автоматически"')}
+        ${qInput('Предприятие','enterprise',initial.enterprise,'text','placeholder="Автоматически"')}
+        ${qInput('Часовой пояс','timezone',initial.timezone,'text','placeholder="Автоматически"')}
+        ${extras.map((f,i)=>qInput((f.label||f.key)+(f.required_before_call?' · обязательно':''),'x'+i,initial['x'+i])).join('')}
+      </div>
+    </details></div>`,'Проверить строки',async data=>{
+      const values=S.importDraft=Object.fromEntries(data);
+      const columns=qColumns(values.text,values.source);
+      if(!columns.length)throw Error('Проверьте заголовки таблицы и разделители.');
+      const match=(name,pattern)=>values[name]||columns.find(h=>pattern.test(h.trim()))||'';
+      const phone=match('phone',/^(телефон|тел\.?|номер|номер телефона|phone|mobile|phone_e164)$/i);
+      const enterprise=match('enterprise',/^(предприятие|название|компания|организация|enterprise|name|company)$/i);
+      const timezone=match('timezone',/^(часовой пояс|timezone|time_zone)$/i);
+      const fields=[['phone',phone],['enterprise',enterprise],['timezone',timezone],
+        ...extras.map((f,i)=>[f.key,values['x'+i]])];
+      const mapping=Object.fromEntries(fields.filter(([,v])=>v?.trim()));
+      if(!phone){qImportReview(values,columns,mapping);return false;}
+      await qCheckRows(values,columns,mapping);
+      return false;
+    },'side');
+  $('#q-raw').oninput=e=>{
+    const first=e.target.value.split(/\r?\n/,1)[0];
+    if(first.includes('\t'))e.target.form.elements.source.value='paste';
+    else if(first.includes(','))e.target.form.elements.source.value='csv';
+  };
+}
+async function qCheckRows(values,columns,mapping){
+  const form=$('#modal-form');
+  const preview=await api(campaign('/import/preview'),'POST',{source:values.source,text:values.text,mapping});
+  if(modal.open&&form===$('#modal-form'))qImportReview(values,columns,mapping,preview);
+}
+function qImportReview(values,columns,mapping,preview){
+  const choices=columns.map(c=>[c,c]);
+  const rows=list(preview?.rows).map(r=>{
+    const errors=Object.keys(r.errors||{}),extra=Object.keys(r.fields||{}).length;
+    const label=r.status==='accepted'?'Добавим':r.status==='duplicate'?'Дубль':errors.includes('phone')?'Проверьте номер':'Ошибка';
+    const status=`<span class="sm ${r.status==='accepted'?'accent':'muted'}">${label}</span>`;
+    return `<div class="q-receipt"><div class="grow">${esc(r.row_number)}. ${esc(r.enterprise||'Без названия')}
+      <div class="time">${esc(r.phone||'—')}</div></div>
+      ${errors.length||extra?`<details class="q-issues"><summary title="${errors.length?'Показать замечания':'Показать поля карточки'}">${status}</summary>
+        ${errors.length?details(r.errors):''}${extra?details(r.fields):''}</details>`:status}</div>`;
+  }).join('');
+  dialog('Проверка контактов',`<div class="stack"><div class="formgrid">
+    ${qSelect('Предприятие','enterprise',[['','Не указано'],...choices],mapping.enterprise||'')}
+    ${qSelect('Телефон','phone',[['','Выберите столбец'],...choices],mapping.phone||'','required')}</div>
+    <div id="q-receipt" aria-live="polite">${preview?`<h3>Добавим ${esc(preview.accepted)} · Дубли ${esc(preview.duplicates)} · Ошибки ${esc(preview.errors)}</h3>
+      <div class="q-space">${rows||'Нет строк для импорта'}</div>`:'Укажите столбец с телефоном.'}</div>
+    <p id="q-map-note" class="tip" hidden>Сопоставление изменилось. Проверьте строки ещё раз.</p></div>`,
+    preview?'Подтвердить импорт':'Проверить строки',async data=>{
+      const phone=data.get('phone'),enterprise=data.get('enterprise');
+      if(!preview||phone!==mapping.phone||enterprise!==(mapping.enterprise||'')){
+        const updated={...mapping,phone,enterprise};
+        if(!enterprise)delete updated.enterprise;
+        Object.assign(values,{phone,enterprise});
+        await qCheckRows(values,columns,updated);
+        return false;
+      }
+      if(!preview.accepted)throw Error('Нет подходящих строк для импорта.');
+      const receipt=await api(campaign('/import'),'POST',{import_id:preview.import_id});
+      S.importDraft=null;S.tab='contacts';S.checked=new Set(list(receipt.contact_ids));
+      await loadQueue();render();flash('Импорт подтверждён');
+    },'side');
+  qBack('Исправить',qImportBox);
+  const form=$('#modal-form'),submit=form.querySelector('button[type="submit"]');
+  const sync=()=>{
+    const changed=form.elements.phone.value!==(mapping.phone||'')||form.elements.enterprise.value!==(mapping.enterprise||'');
+    $('#q-map-note').hidden=!changed;
+    $('#q-receipt').hidden=changed;
+    submit.disabled=!changed&&!!preview&&!preview.accepted;
+    submit.textContent=changed||!preview?'Проверить строки':'Подтвердить импорт';
+  };
+  form.onchange=sync;
+  sync();
+}
+
+
+function qStartDialog(previous={}){
+  const selected=qSelected(),version=S.c.published_version;
+  if(!selected.length)throw Error('Выберите хотя бы один доступный контакт.');
+  if(!version)throw Error('Сначала опубликуйте кампанию.');
+  const browserZone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const manager=S.tree.managers.find(m=>m.id===S.c.published_manager_id);
+  const local=value=>esc(new Date(value).toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'short'}));
+  dialog('Настроить запуск',`<div class="stack"><p>${esc(S.c.name)} · Выбрано контактов — ${selected.length}</p>
+    ${qInput('Начало','start',previous.start,'datetime-local','id="q-begin"')}
+    ${qInput('Завершение','end',previous.end,'datetime-local','id="q-end"')}
+    <p class="tip">Время браузера · ${esc(browserZone)}. Если оставить поля пустыми, запуск начнётся сразу и будет без даты окончания.</p>
+    <p class="tip">Для звонков используется рабочее окно опубликованной кампании. За его пределами задания ожидают доступного времени.</p>
+    </div>`,'Проверить запуск',data=>{
+      const start=data.get('start'),end=data.get('end');
+      if((start&&+new Date(start)<Date.now()-60000)||(end&&+new Date(end)<=(start?+new Date(start):Date.now())))
+        throw Error('Начало должно быть в будущем, завершение — позже начала.');
+      const body={command_id:uuid(),contact_ids:selected.map(r=>r.contact_id)};
+      if(start)body.starts_at=new Date(start).toISOString();
+      if(end)body.ends_at=new Date(end).toISOString();
+      dialog('Проверьте запуск',`<dl>${pair('Кампания',esc(S.c.name))}
+        ${pair('Менеджер',esc(manager?.name||S.c.published_manager_id||'—'))}${pair('Публикация',esc(version))}
+        ${pair('Начало',start?local(start):'Сразу')}${pair('Завершение',end?local(end):'Без срока')}
+        ${pair('Зона браузера',esc(browserZone))}${pair('Получатели · '+selected.length,selected.map(c=>esc(c.enterprise||c.phone)).join(', '))}</dl>
+        <div class="note q-space">Задания появятся в очереди. ${esc(qNoDial())}.</div>`,
+        'Создать запуск',()=>{
+          const ids=qSelected().map(c=>c.contact_id);
+          if(version!==S.c.published_version||ids.length!==body.contact_ids.length||ids.some((v,i)=>v!==body.contact_ids[i]))
+            throw Error('Изменились версия или выбор контактов. Откройте настройки запуска заново.');
+          return command('start',body);
+        });
+      qBack('Назад',()=>qStartDialog({start,end}));
+      return false;
+    });
+}
+async function queueAction(act,id,b){
+  if(!S.c)return false;
+  switch(act){
+    case 'q-contacts':
+      if(S.page===1)return goTab('contacts');
+      if(!canLeave())return;
+      if(S.dirty)return reload(S.manager.id,S.c.id,1,'contacts');
+      return navigate(()=>Object.assign(S,{page:1,tab:'contacts',selected:[],contact:null,job:null}));
+    case 'q-test':
+      if(S.c.published_version&&canLeave())return reload(S.manager.id,S.c.id,0,'simulate');
+      return;
+    case 'q-job':return qJobInfo(id);
+    case 'q-cancel-slot':return handle('cancel-slot',id,b);
+    case 'q-history':modal.close();return handle('job',id,b);
+    case 'q-active':modal.close();return handle('active-run',id,b);
+    case 'q-conversations':return handle('contact-history',id,b);
+    case 'q-person':return qPersonInfo(id);
+    case 'q-clear':{
+      const input=$('#q-find');
+      input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();return;
+    }
+    case 'q-import':return qImportBox();
+    case 'q-start':return qStartDialog();
+    default:return false;
+  }
+}
+
+
+
+const uxBtn=(act,key,t,i='',css='btn',attrs='')=>btn(act,t,i,css,`data-id="${esc(key)}" ${attrs}`);
+const uxTabs=(arr,current,act)=>`<div class="tabs">${arr.map(([k,t])=>uxBtn(act,k,t,'','',`aria-pressed="${current===k}"`)).join('')}</div>`;
+function uxTable(headers,rows){
+ return `<div class="box table ux-table"><table><thead><tr>${headers.map(([t,c])=>`<th class="${c||''}">${t}</th>`).join('')}</tr></thead><tbody>${rows.map(cols=>`<tr data-open="row">${cols.map((v,i)=>`<td class="${headers[i]?.[1]||''}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+document.addEventListener('click',e=>{
+ const tr=e.target.closest('.ux-table tr[data-open]');
+ if(!tr||e.target.closest('button,a,input,select,summary')||window.getSelection()?.toString())return;
+ tr.querySelector('button')?.click();
+});
+function uxCompany(r,act='attempt',id=r.attempt_id){
+ const name=r.enterprise||r.contact||who(r);
+ let hash=0;for(const c of String(r.contact_id??name))hash=(hash*31+c.codePointAt(0))%8;
+ return uxBtn(act,id,stamp(hash)+esc(name)+(r.urgent?'<span class="flag" aria-label="Срочно" title="Срочно">!</span>':''),'','company');
+}
+const uxValue=v=>v==null||v===''?'—':typeof v==='number'?v.toLocaleString('ru-RU',{maximumFractionDigits:8}):typeof v==='object'?JSON.stringify(v):String(word(v));
+const uxItem=(t,k)=>t?.fields?.[k]??t?.[k];
+const uxDesc=r=>historicalTables(publishedFields(),[r]).flatMap(f=>list(r.tables?.[f.key]).map(t=>f.fields.map(c=>uxItem(t,c.key)).filter(v=>v!=null).slice(0,2).map(v=>esc(uxValue(v?.value??v))+(v?.unit?' '+esc(v.unit):'')).join(' · '))).join('<br>')||esc(uxValue(val(r,'business_outcome')));
+function uxFact(v,aid,inline=false){
+ const value=esc(uxValue(v&&Object.hasOwn(v,'value')?v.value:v))+(inline&&v?.unit?' '+esc(v.unit):'');
+ const refs=[v?.source].flat().filter(Boolean).map(s=>typeof s==='string'?{source_id:s}:s).filter(s=>s.source_id);
+ return refs.length?refs.map((s,i)=>uxBtn('fact-source',JSON.stringify([s.attempt_id||aid,s.source_id]),(i?'':value)+' '+ic('wave'),'','pricebtn',`aria-label="Открыть источник · ${value}"`)).join(' '):value;
+}
+function resultsUI(){
+ const overview=S.mode==='home',ref=S.mode==='refusals',f=plainFilters(),count=Object.keys(f).length;
+ const controls=overview?pick(S.uxDays,'Период статистики',[[7,'7 дней'],[30,'30 дней'],[90,'90 дней']],'days')+btn('q-contacts','Новый запуск','plus','btn main'):
+   btn('ux-export','Экспорт','export','btn','id="export"'+(ref||!S.resultSnapshot||S.resultError||!S.rows.length?' disabled title="Выгрузка доступна для результатов воронки и таблицы"':''));
+ const search=`<label class="search">${ic('search')}<input type="search" id="search" aria-label="Поиск по результатам" placeholder="${ref?'Поиск по отказам':'Контакт или позиция'}" value="${esc(ref?S.uxRef:f.q)}"></label>`;
+ const urgent=f.urgent==='true';
+ const tools=overview?'<button type="button" class="muted sm desktop" data-act="refresh" title="Обновить данные" id="ux-updated">Обновить</button>':`<div class="actions">${search}${ref?'':btn('ux-urgent','Срочно','','btn'+(urgent?' checked':''),`aria-pressed="${urgent}"`)+btn('ux-filter','Фильтры'+(count?' · '+count:''),'filter')}</div>`;
+ const top=head('Результаты',controls)+`<div class="between contenthead result-tools">${uxTabs([['home','Обзор'],['board','Воронка'],['list','Таблица'],['refusals','Отказы']],S.mode,'mode')}${tools}</div>`;
+ if(overview)return top+'<div id="overview" aria-busy="true"><p class="box pad" role="status">Загружаем статистику…</p></div>';
+ if(S.resultError)return top+'<div id="results-error" role="alert">'+empty('Не удалось загрузить результаты',S.resultError+' Фильтры сброшены. Выгрузка недоступна до обновления данных.',button('retry-results','Загрузить заново','refresh'))+'</div>';
+ const strip=ref?'':`<div class="actions filterstrip">${Object.entries(f).map(([k,v])=>uxBtn('ux-remove',k,esc(names[k]||k)+' · '+esc(word(v))+ic('x'),'','btn small')).join('')}${count?btn('reset-filters','Сбросить всё','','txtbtn'):''}</div>`;
+ return top+strip+`<div id="rows">${uxRows()}</div><div class="actions ux-more">${btn("refresh","Обновить","retry","btn small")}</div>`;
+}
+function uxRows(){
+ if(S.mode==='refusals'){
+   const q=(S.uxRef||'').trim().toLowerCase();
+   const rr=S.refusals.flatMap((r,i)=>[who(r),r.phone_e164,word(r.reason),r.quote].join(' ').toLowerCase().includes(q)?[[uxCompany(r,'refusal',i),`<span class="time">${esc(r.phone_e164||'—')}</span>`,`<span class="state">${ic('off','sub')}${esc(uxValue(r.reason||r.kind))}</span>`,esc(r.scope?word(r.scope):date(r.occurred_at||r.created_at)),endCell(r.attempt_id?uxBtn('attempt',r.attempt_id,'Открыть',r.audio_ref?'wave':'doc','txtbtn'):'—')]]:[]);
+   return rr.length?'<p class="tip refhint">Отдельный реестр отказов кампании. Откройте карточку, чтобы проверить причину и источник.</p>'+uxTable([['Предприятие'],['Телефон','extra'],['Причина','info'],['Область или время'],['Материалы']],rr):empty(q?'Ничего не найдено':'В кампании нет отказов');
+ }
+ const rows=S.rows;
+ if(!rows.length)return empty(Object.keys(plainFilters()).length?'По этим условиям ничего нет':'В кампании пока нет результатов','Результаты появятся после обработки звонков.',Object.keys(plainFilters()).length?button('reset-filters','Сбросить фильтры'):'','board');
+ const tail=`<div class="foot">Показано ${rows.length} из ${esc(S.total??rows.length)} · Последняя карточка каждого контакта в запуске</div>`;
+ if(S.mode==='board'){
+   const stages=[...new Set([...list(S.c.blocks.funnel.stages),...rows.map(r=>val(r,'stage'))].filter(Boolean))];
+   const group=(s,arr)=>`<section class="lane"><div class="lanehead"><span class="count">${arr.length}</span><h3>${esc(s||'Без бизнес-этапа')}</h3></div>${arr.map(([r,i])=>uxBtn('result',i,`<span class="company flex">${stamp(i)}${esc(who(r))}</span><span class="muted sm">${uxDesc(r)}</span><span class="tkfoot">${ic(r.urgent?'warn':'done',r.urgent?'accent':'sub')} ${esc(uxValue(val(r,'next_action')))}</span>`,'','box ticket')).join('')||'<p class="sm">Нет контактов</p>'}</section>`;
+   if(rows.some(r=>!val(r,'stage')))stages.push('');
+   return `<div class="board-switch">${select('Этап воронки','board-stage',[['-1','Все этапы'],...stages.map((s,i)=>[String(i),s||'Без бизнес-этапа'])],'-1','id="board-stage"')}</div><div class="board agroboard ux-board">${stages.map(s=>group(s,rows.map((r,i)=>[r,i]).filter(([r])=>(val(r,'stage')||'')===s))).join('')}</div>`+tail;
+ }
+ const schemas=historicalTables(publishedFields(),rows);
+ const columns=[...new Set(rows.flatMap(r=>Object.keys(r.fields||{})))].filter(k=>k!=='enterprise').map(k=>publishedFields().find(f=>f.key===k)||{key:k});
+ const renderTable=f=>{
+   const fields=f.fields;
+   const data=rows.flatMap((r,i)=>{
+     const items=list(r.tables?.[f.key]??val(r,f.key)??(f.key==='items'?r.items:undefined));
+     return (items.length?items:[null]).map(t=>{
+       const cells=fields.map(c=>uxFact(uxItem(t,c.key),r.attempt_id,!c.unit));
+       const mobile=fields.slice(1).map(c=>uxItem(t,c.key)).filter(v=>v!=null).map(v=>' · '+uxFact(v,r.attempt_id,true)).join('');
+       if(cells.length)cells[0]+=`<span class="mobile ux-inline">${mobile}</span>`;
+       return [uxCompany(r,'result',i),...cells,`<span class="sm">${esc(uxValue(val(r,'stage')))}</span><p class="xs">${esc(uxValue(val(r,'next_action')))}</p>`,endCell(t?.item_id?`<span class="sr">${esc(t.item_id)}</span>`:'')];
+     });
+   });
+   return `<div class="lot-table">${uxTable([['Предприятие'],...fields.map((c,i)=>[esc(c.label||c.key)+(c.unit?', '+esc(c.unit):''),i===0?'info':'']),['Этап / Действие',fields.length?'extra':'info'],['']],data)}</div>`;
+ };
+ const base=uxTable([['Контакт'],['Запуск','info'],...axes.map(k=>[esc(names[k]||k)]),...columns.map(f=>[esc(f.label||f.key)])],rows.map((r,i)=>[uxCompany(r,'result',i),esc(r.run_id),...axes.map(k=>esc(uxValue(val(r,k)))),...columns.map(f=>uxFact(r.fields?.[f.key],r.attempt_id,true))]));
+ return schemas.map(f=>(schemas.length>1?`<h3>${esc(f.label||f.key)}</h3>`:'')+renderTable(f)).join('')+(schemas.length?`<details class="ux-more"><summary>Карточки и четыре статуса</summary>${base}</details>`:base)+tail;
+}
+function uxFilters(){
+ const f=S.filters;
+ const fields=`<div class="legacy">${grid(input('Поиск','q',f.q,'search')+
+    select('Менеджер при звонке','manager_id',[['','Все менеджеры'],...S.tree.managers.map(m=>[m.id,m.name])],f.manager_id)+
+    select('Этап','stage',[['','Все этапы'],...S.c.blocks.funnel.stages],f.stage)+
+    input('ID запуска','run_id',f.run_id)+input('Статус связи','technical_status',f.technical_status,'search','list="line-states"')+
+    select('Статус отказа','refusal_status',[['','Любой'],['active','Активен'],['refused_non_target','Не подходит'],['refused_do_not_call','Больше не звонить']],f.refusal_status)+
+    input('Итог','business_outcome',f.business_outcome)+input('Следующее действие','next_action',f.next_action,'search','list="next-actions"')+
+    select('Срочность','urgent',[['','Любая'],['true','Срочно'],['false','Обычная']],f.urgent)+
+    select('Полнота','incomplete',[['','Любая'],['true','Неполные'],['false','Полные']],f.incomplete),'three')}
+    <datalist id="line-states">${options(['answered','no_answer','busy','failed','rejected','cancelled'].map(k=>[k,word(k)]))}</datalist>
+    <datalist id="next-actions">${options(actions)}</datalist></div>`;
+ dialog('Фильтры',fields,'Применить',async data=>{await getResults(Object.fromEntries(data));render();});
+ $('#modal-form').dataset.filters='true';
+}
+async function uxResults(act,id){
+ if(act==='ux-filter')return uxFilters();
+ if(act==='ux-export')return dialog('Экспорт',`<p>Показанная выборка · ${S.rows.length} карточек. Выгрузка учитывает применённые фильтры.</p><div class="actions ux-more">${button('export','CSV · ZIP','download','csv')}${button('export','JSON','download','json')}</div>`);
+ if(act==='ux-remove'||act==='ux-urgent'){
+   const f={...S.filters};
+   if(act==='ux-remove')delete f[id];else f.urgent=f.urgent==='true'?'':'true';
+   await getResults(f);render();return;
+ }
+ if(act==='ux-review'||act==='ux-all'){
+   S.mode='list';S.filters=act==='ux-review'?{next_action:'manager_review'}:{};
+   await getResults();render();window.scrollTo(0,0);return;
+ }
+}
+let uxQueryTimer;
+document.addEventListener('input',e=>{
+ const el=e.target;
+ if(el.id!=='search')return;
+ if(S.mode==='refusals'){S.uxRef=el.value;$('#rows').innerHTML=uxRows();return;}
+ clearTimeout(uxQueryTimer);
+ $('#export').disabled=true;
+ const apply=()=>{
+   if(!el.isConnected)return;
+   if(busy){uxQueryTimer=setTimeout(apply,100);return;}
+   if(el.value===(S.filters.q||'')){$('#export').disabled=!S.resultSnapshot||!S.rows.length;return;}
+   task(async()=>{
+     const q=el.value;
+     await getResults({...S.filters,q});
+     if(!el.isConnected)return;
+     if(el.value!==q){uxQueryTimer=setTimeout(apply,50);return;}
+     const focus=document.activeElement===el,caret=el.selectionStart;
+     render();if(focus){$('#search').focus({preventScroll:true});$('#search').setSelectionRange(caret,caret);}
+   });
+ };
+ uxQueryTimer=setTimeout(apply,300);
+});
+document.addEventListener('change',e=>{
+ if(e.target.id==='board-stage')document.querySelectorAll('.ux-board .lane').forEach((el,i)=>el.hidden=e.target.value!=='-1'&&i!==Number(e.target.value));
+});
+
+
+const uxLocal=(t,tz=zone(),part='full')=>{
+ const d=new Date(t);
+ if(!t||!Number.isFinite(d.getTime()))return '—';
+ const cfg={timeZone:tz,day:'2-digit',month:'2-digit',year:'numeric'};
+ if(part==='day')return d.toLocaleDateString('sv-SE',cfg);
+ if(part==='time')return d.toLocaleTimeString('ru-RU',{timeZone:tz,hour:'2-digit',minute:'2-digit'});
+ return d.toLocaleString('ru-RU',{timeZone:tz,day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'});
+};
+function journalUI(){
+ const modes=trainingEnabled()?tabs([['journal','Звонки'],['training','Тренировки']],S.tab,'journal-mode'):'';
+ if(trainingEnabled()&&S.tab==='training')return `<div class="legacy">${modes}${trainingView()}</div>`;
+ const job=S.job?panel('Решение по заданию',details(S.job),'Событие очереди может существовать без попытки.',button('clear-job','Убрать','close','','small')):'';
+ const tz=S.uxDay?.tz||zone();
+ const controls=(S.uxDay?btn('ux-home','К статистике','chart'):'')+(S.contact!=null?btn('all-calls','Все звонки','phone'):'');
+ const scope=S.contact!=null?'Контакт '+esc(S.contact):S.uxDay?esc(S.uxDay.day):'Вся кампания';
+ return head('Журнал звонков',controls,scope+' · '+esc(tz))+modes+job+
+  `<div class="between contenthead logtools">${uxTabs([['','Все звонки'],['record','С аудио'],['ref','Отказы'],['miss','Недозвоны']],S.uxStatus,'ux-logtype')}<div class="actions">${S.uxDay?btn('all-calls',esc(S.uxDay.day),'x','btn small'):''}<label class="search">${ic('search')}<input type="search" id="logsearch" aria-label="Поиск по журналу" placeholder="Предприятие или номер" value="${esc(S.uxSearch)}"></label></div></div><div id="journalrows">${uxJournalRows()}</div>
+  <div id="tracks" class="legacy ${S.selected.length===2?'compare':''}">${S.selected.map(trackView).join('')}</div>`;
+}
+function uxJournalRows(){
+ const kind=S.uxStatus,tz=S.uxDay?.tz||zone();
+ const filtered=S.attempts.filter(r=>(!S.uxDay||uxLocal(r.started_at,tz,'day')===S.uxDay.day)&&(!kind||(kind==='record'?r.recording_state==='ready':kind==='ref'?r.has_refusal:!r.answered_at&&!!r.ended_at))&&[who(r),r.phone_e164,r.run_id,r.attempt_id,r.contact_id].join(' ').toLowerCase().includes(S.uxSearch.trim().toLowerCase())).sort((a,b)=>Date.parse(b.started_at)-Date.parse(a.started_at));
+ S.uxPage=Math.max(0,Math.min(S.uxPage,Math.ceil(filtered.length/14)-1));
+ const offset=S.uxPage*14,rows=filtered.slice(offset,offset+14);
+ if(!rows.length)return empty('Нет попыток',S.job?'Для задания звонков ещё не было.':'Измените условия или вернитесь к полному журналу.',btn('all-calls','Все звонки'),'phone');
+ return uxTable([['Предприятие'],['Связь','info'],['Разговор','extra'],['Материалы'],['Начало']],rows.map(r=>{
+   const recorded=r.recording_state==='ready',seconds=(Date.parse(r.ended_at)-Date.parse(r.answered_at))/1000;
+   return [uxCompany(r),`<span class="state">${ic(r.answered_at?'phone':'off',r.answered_at?'accent':'sub')}${esc(word(r.status))}${recorded?'<span class="mobile"> · Аудио</span>':''}</span>`,seconds>=0?'<span class="mono sm">'+dur(Math.round(seconds))+'</span>':'—',recorded?`<span class="state">${ic('wave','accent')} Запись</span>`:r.answered_at?esc(recordingNames[r.recording_state]||'Нет записи'):'—',endCell(`<span class="time">${esc(uxLocal(r.started_at,tz))}</span>`+(S.selected.length===1&&S.selected[0].attempt_id!==r.attempt_id?uxBtn('compare',r.attempt_id,'Сравнить','','btn small'):''))];
+ }))+`<div class="between pager"><span class="muted sm">${offset+1}–${offset+rows.length} из ${num(filtered.length)}</span><div class="actions">${btn('ux-prev','Назад','','btn small',offset?'':'disabled')}${btn('ux-next','Далее','','btn small',offset+14<filtered.length?'':'disabled')}</div></div>`;
+}
+document.addEventListener('input',e=>{
+ if(e.target.id!=='logsearch')return;
+ S.uxSearch=e.target.value;S.uxPage=0;$('#journalrows').innerHTML=uxJournalRows();
+});
+function uxOffers(r){
+ return historicalTables(publishedFields(),[r]).flatMap(f=>list(r.tables?.[f.key]).map(t=>{
+   const values=f.fields.filter(c=>uxItem(t,c.key)!=null);
+   const item=c=>uxItem(t,c.key);
+   const title=values.find(c=>['string','enum'].includes(c.type)&&typeof item(c).value==='string'&&item(c).value.trim());
+   const numbers=values.filter(c=>c.type==='number'&&item(c).value!=null);
+   const rest=values.filter(c=>c!==title&&!numbers.includes(c));
+   const amount=numbers.map((c,i)=>{
+     const unit=i?item(numbers[i-1]).unit:null;
+     const separator=unit&&String(item(c).unit||'').endsWith('/'+unit)?'×':'·';
+     return (i?`<span class="muted">${separator}</span>`:'')+`<span title="${esc(c.label||c.key)}">${uxFact(item(c),r.attempt_id,true)}</span>`;
+   }).join('');
+   return `<article class="offer"><div class="between"><h3>${title?uxFact(item(title),r.attempt_id,true):esc(f.label||f.key)}</h3><span class="kicker">${esc(t.item_id)}</span></div>
+    ${amount?`<div class="offerval">${amount}</div>`:''}
+    ${rest.length?`<p class="sm">${rest.map(c=>esc(c.label||c.key)+' · '+uxFact(item(c),r.attempt_id,true)).join(' · ')}</p>`:''}
+    <details><summary class="txtbtn sm">Поля и источники</summary><dl>${values.map(c=>pair(esc(c.label||c.key),fact(item(c),r.attempt_id))).join('')}</dl></details></article>`;
+ })).join('');
+}
+function uxSelectTrack(index){
+ const chooser=$('#ux-track');
+ if(!chooser)return;
+ if(chooser.value!==String(index))chooser.value=String(index);
+ for(const player of modal.querySelectorAll('.audiobox audio')){
+   player.hidden=player.id!=='ux-audio-'+index;
+   if(player.hidden)player.pause();
+ }
+}
+modal.addEventListener('change',e=>{if(e.target.id==='ux-track')uxSelectTrack(e.target.value);});
+function uxAudio(a){
+ const tracks=a.tracks.map((t,i)=>[i,t.direction==='in'?'Собеседник':'Менеджер']);
+ return `<div class="audiobox"><div class="between"><strong class="sm">Запись разговора</strong>
+  <select id="ux-track" class="muted xs" aria-label="Звуковая дорожка">${opts(tracks,0)}</select></div>
+  ${a.tracks.map((t,i)=>`<audio aria-label="${tracks[i][1]}" controls ${i?'hidden':''} preload="metadata" id="ux-audio-${i}" src="/api${campaign('/attempts/'+enc(a.attempt_id)+'/audio/'+enc(t.track_id))}"></audio>`).join('')}</div>`;
+}
+function uxAxes(r){
+ return `<dl class="axis">${axes.map((k,i)=>pair(['Статус связи','Этап воронки','Дальше','Отказ'][i],esc(uxValue(val(r,k))))).join('')}</dl>`;
+}
+function uxResultDetails(r,title){
+ const facts=Object.entries(r.fields||{}).map(([k,v])=>pair(esc(publishedFields().find(f=>f.key===k)?.label||k),fact(v,r.attempt_id))).join('');
+ dialog(title,`<div class="stack"><div class="actions">${r.attempt_id?button('attempt','Открыть звонок','time',r.attempt_id,'main'):''}${r.contact_id!=null?button('contact-history','Найти звонки','phone',r.contact_id):''}
+  ${r.source_id&&r.attempt_id?button('fact-source','Проверить цитату','wave',JSON.stringify([r.attempt_id,r.source_id])):''}</div>
+  ${r.quote?`<p>${esc(r.quote)}</p>`:''}${uxOffers(r)}${r.axes?uxAxes(r):''}<dl>${facts}</dl>
+  <details><summary>Все данные</summary>${details(r)}</details></div>`,'',null,'side');
+}
+async function uxCall(id,evidence=null){
+ const a=await api(campaign('/attempts/'+enc(id)));
+ if(a.campaign_id!==S.c.id||a.attempt_id!==id)throw Error('Попытка принадлежит другой кампании.');
+ const r=a.result||{},ready=a.recording_state==='ready'&&list(a.tracks).length;
+ const focus=evidence?.utterance?.utterance_id??evidence?.utterance_id??evidence?.utterances?.[0]?.utterance_id;
+ const tab=focus!=null?'script':evidence?.kind==='tool'?'api':'summary';
+ const audio=ready?uxAudio(a):`<p class="tip ux-more">${esc(recordingNames[a.recording_state]||'Нет записи')}</p>`;
+ const script=list(a.utterances).map((u,i)=>{
+   const n=list(a.tracks).findIndex(t=>t.track_id===u.track_id);
+   const target=focus!=null&&u.utterance_id===focus;
+   const offset=(target&&evidence.track_id===u.track_id?evidence.audio_start_ms:null)??u.audio_start_ms??(u.start_ms-a.tracks?.[n]?.start_ms);
+   const time=dur(Math.max(0,Math.floor(u.start_ms/1000)));
+   const seek=ready&&n>=0&&Number.isFinite(offset)&&offset>=0?uxBtn('ux-seek',n+':'+offset,time,'','mono timebtn',`aria-label="Воспроизвести с ${time}"`):`<span class="mono">${time}</span>`;
+   return `<div class="utter${target?' focus':''}" tabindex="-1">${seek}<div><strong class="sm">${esc(u.direction==='in'?'Собеседник':u.direction==='out'?'Менеджер':word(u.speaker))}</strong><p>${esc(u.text)}</p></div></div>`;
+ }).join('');
+ const sources=list(a.sources).map(s=>uxBtn('fact-source',JSON.stringify([id,s.source_id]),esc(s.field||s.source_id),'wave','btn small')).join('');
+ const apiLog=list(a.tools).map(t=>`<div class="note"><strong>${esc(t.tool_id||t.tool_call_id)}</strong><p class="tip">${esc(word(t.status))}</p>${details(t)}</div>`).join('');
+ const name=r.enterprise||a.enterprise||a.phone_e164||who(a);
+ const employee=S.tree.managers.find(m=>m.id===a.manager_id)?.name;
+ const compare=S.selected.length===1&&S.selected[0].attempt_id!==id;
+ dialog(name,`<div class="between sm"><span class="muted">${esc(uxLocal(a.started_at,S.uxDay?.tz||zone()))}${employee?' · '+esc(employee):''}</span><span class="mono">${esc(a.run_id)}</span></div>
+ <p class="sm">${esc(a.phone_e164||'Номер недоступен')} · ${esc(word(a.status))}</p>${audio}
+ <div class="calltabs">${uxTabs([['summary','Карточка'],['script','Расшифровка'],['api','Лог API']],tab,'ux-calltab')}</div>
+ ${evidence?`<details class="ux-source"><summary>Источник · ${esc(evidence.quote||evidence.source_id)}</summary>${details(evidence)}</details>`:''}
+ <div class="callsection" data-part="summary" ${tab==='summary'?'':'hidden'}>
+ <div class="callsummary">${a.refusal?`<p>${esc(word(a.refusal.reason))} · ${esc(a.refusal.quote)}</p>`:''}${uxOffers(r)}${uxAxes({...r,technical_status:a.status})}
+ ${r.fields?`<dl>${Object.entries(r.fields).map(([k,v])=>pair(esc(publishedFields().find(f=>f.key===k)?.label||k),uxFact(v,id,true))).join('')}</dl>`:''}
+ <div class="actions">${sources}</div></div></div>
+ <div class="callsection" data-part="script" ${tab==='script'?'':'hidden'}>${script||'<p class="tip">У этой попытки нет расшифровки.</p>'}</div>
+ <div class="callsection" data-part="api" ${tab==='api'?'':'hidden'}>${apiLog||'<p class="tip">Внешних запросов в этой попытке нет.</p>'}</div>
+ <div class="actions ux-more">${button('contact-history','Найти звонки','phone',a.contact_id)}${button('ux-tracks','Подробности и сравнение','time',id)}${compare?button('compare','Сравнить','',id,'main'):''}</div>`,'',null,'side');
+ if(focus!=null){
+   const line=$('#dialog .utter.focus');
+   if(!line)throw Error('Реплика недоступна в этой версии расшифровки.');
+   line.focus({preventScroll:true});line.scrollIntoView({block:'nearest'});
+   const seek=line.querySelector('[data-act=ux-seek]');
+   if(seek)uxSeek(seek.dataset.id,false);
+ }
+}
+function uxSeek(id,play){
+ const [index,ms]=id.split(':').map(Number),player=$('#ux-audio-'+index);
+ if(!modal.open||!player||!Number.isFinite(ms)||ms<0)throw Error('Дорожка недоступна.');
+ for(const a of document.querySelectorAll('audio'))a.pause();
+ uxSelectTrack(index);player.currentTime=ms/1000;
+ if(play)return player.play().catch(()=>{throw Error('Не удалось воспроизвести запись.');});
+}
+async function uxAction(act,id,b){
+ switch(act){
+ case 'ux-calltab':
+   for(const el of modal.querySelectorAll('[data-part]'))el.hidden=el.dataset.part!==id;
+   for(const el of modal.querySelectorAll('.calltabs button'))el.setAttribute('aria-pressed',String(el===b));
+   return;
+ case 'ux-seek':
+   for(const line of modal.querySelectorAll('.utter'))line.classList.toggle('focus',line.contains(b));
+   return uxSeek(id,true);
+ case 'ux-tracks':return openAttempt(id);
+ case 'ux-prev':case 'ux-next':case 'ux-logtype':
+   if(act==='ux-logtype'){S.uxStatus=id;S.uxPage=0;render();[...document.querySelectorAll('.logtools .tabs button')].find(t=>t.dataset.id===id)?.focus({preventScroll:true});return;}
+   S.uxPage+=act==='ux-prev'?-1:1;$('#journalrows').innerHTML=uxJournalRows();$('.logtools').scrollIntoView();return;
+ case 'ux-resetgoal':case 'ux-formula':case 'ux-metric':case 'ux-day':return uxStatsAction(act,id);
+ default:return uxResults(act,id);
+ }
+}
+
+
+const statLabels=['Все звонки','Ответили','Доля ответов','Средний разговор','Конверсия в цель','Согласованные перезвоны','Отказы'];
+const statKeys=['calls','answered','answer_rate_pct','avg_talk_sec','conversion_pct','callbacks','refusals'];
+const fmt=(n,i)=>n==null?'—':i===3?dur(Math.round(n)):i===2||i===4?pct(n):num(n);
+const uxDate=(start,i)=>new Date(Date.parse(start+'T00:00:00Z')+86400000*i).toISOString().slice(0,10);
+const uxLabel=(s,year=false)=>new Date(s+'T00:00:00Z').toLocaleDateString('ru-RU',{timeZone:'UTC',day:'numeric',month:'short',...(year?{year:'numeric'}:{})}).replace(/\.$/,'');
+const uxRange=p=>uxLabel(p.start)+' – '+uxLabel(p.end);
+// This choice belongs to the current tab and campaign. Never write it into the published funnel.
+const overviewGoals=new Map();
+let overviewRequest=null,overviewData=null;
+function cancelOverview(){overviewRequest?.abort();overviewRequest=null;overviewData=null;}
+async function loadOverview(){
+ const node=$('#overview'),cid=S.c.id;
+ if(!node)return;
+ cancelOverview();
+ const request=overviewRequest=new AbortController(),q=new URLSearchParams({days:S.uxDays});
+ if(S.uxGoal)q.set('goal_stage',S.uxGoal);
+ node.setAttribute('aria-busy','true');
+ node.innerHTML='<p class="box pad" role="status">Загружаем статистику…</p>';
+ const timeout=setTimeout(()=>request.abort(),15000);
+ try{
+   const data=await api(campaign('/statistics?'+q),'GET',undefined,false,request.signal);
+   if(!node.isConnected||request!==overviewRequest||S.c?.id!==cid)return;
+   if(data.campaign_id!==cid||(data.state!=='unpublished'&&data.days!==S.uxDays))throw Error('Не удалось подтвердить период или кампанию.');
+   if(data.state==='unpublished'){
+     node.innerHTML=empty('Здесь появятся результаты','Сначала подготовьте и опубликуйте сценарий.',uxBtn('page',0,'Настроить кампанию','edit'));
+     return;
+   }
+   if(data.state!=='ready'||![data.current,data.previous].every(p=>statKeys.every(k=>p?.series?.[k]?.length===S.uxDays)))throw Error('Доступны не все показатели за период.');
+   overviewData=data;S.uxGoal=data.goal_stage||'';
+   if(S.uxGoal)overviewGoals.set(cid,S.uxGoal);else overviewGoals.delete(cid);
+   $('#ux-updated').textContent=uxLabel(data.current.end)+' · '+data.timezone;
+   showOverview();
+ }catch(e){
+   if(node.isConnected&&request===overviewRequest&&e.path==='goal_stage'&&S.uxGoal){
+     overviewGoals.delete(cid);S.uxGoal='';flash('Список этапов изменился. Выберите цель заново.');void loadOverview();return;
+   }
+   if(node.isConnected&&request===overviewRequest)node.innerHTML='<div role="alert">'+empty('Статистика временно недоступна',e.message,btn('refresh','Повторить','retry')+(S.uxGoal?btn('ux-resetgoal','Сбросить цель') :''))+'</div>';
+ }finally{
+   clearTimeout(timeout);if(request===overviewRequest)node.removeAttribute('aria-busy');
+ }
+}
+function uxDelta(a,b,i){
+ if(a==null||b==null||(!b&&i!==2&&i!==4))return '—';
+ const rate=i===2||i===4,d=rate?a-b:100*(a-b)/b;
+ return (d>0?'+':'')+(rate?num(+d.toFixed(1))+' п. п.':pct(d));
+}
+function showOverview(){
+ const {current,previous,review,recent,goal_options,timezone}=overviewData;
+ const t=current.totals;
+ const metric=i=>{
+   const k=statKeys[i],v=t[k],delta=uxDelta(v,previous.totals[k],i);
+   return uxBtn('ux-metric',i,`<span class="mlabel">${ic(['phone','pick','ring','duration','chart','clock','off'][i])}${statLabels[i]}</span><span class="metricval"><span class="number">${fmt(v,i)}</span><span class="delta" title="${delta==='—'?'Нет базы для сравнения':'К предыдущему периоду'}">${delta}</span></span>`,'','metric',`aria-pressed="${i===S.uxMetric}"`);
+ };
+ const series=statKeys[S.uxMetric];
+ const overview=`<section class="box" aria-label="Показатели звонков"><div class="metrics">${[0,1,2,3].map(metric).join('')}</div>
+ <div class="plot" id="plot"></div><div class="legend"><span><i></i>${uxRange(current)}</span><span class="prev"><i></i>${uxRange(previous)}</span>${ib('ux-formula','Как считаются показатели','help','iconbtn explain')}</div></section>`;
+ const latest=`<div class="sectionhead between"><h2>Последние звонки</h2>${uxBtn('page',3,'В журнал '+ic('arrow'),'','txtbtn')}</div>`+
+  (list(recent).length?uxTable([['Предприятие'],['Итог','info'],['Следующий шаг','extra'],['Звонок']],recent.map(r=>[uxCompany(r),esc(r.subject||word(r.status)),`<span class="state">${ic(r.next_action?'done':'off','muted')}${esc(uxValue(r.next_action))}</span>`,endCell(`<span class="time" title="${esc(uxLocal(r.started_at,timezone))}">${esc(uxLocal(r.started_at,timezone,'time'))}</span>`)])):'<p class="box pad">В кампании ещё нет звонков.</p>');
+ const business=`<div class="sectionhead between"><h2>Результаты за период</h2><span class="muted sm">${esc(current.start)} — ${esc(current.end)} · ${esc(timezone)}</span></div>
+ <section class="box ux-biz"><div class="metrics">${[4,5,6].map(metric).join('')}</div><div class="between">
+ <label class="field"><span>Целевой этап</span><select id="ux-goal">${opts([['','Выберите этап'],...goal_options.map(s=>[s,s])],S.uxGoal)}</select></label>
+ <span>${!S.uxGoal?'Выберите цель для расчёта конверсии':t.eligible?'Достигли цели '+fmt(t.goal_hits,0)+' из '+fmt(t.eligible,0):'Нет обработанных разговоров'}</span>
+ <span class="muted sm">Нецелевые · ${num(t.non_target)} &nbsp; Не звонить · ${num(t.do_not_call)}</span></div></section>`;
+ const pending=`<div class="sectionhead between"><h2>На проверке <span class="count">${num(review.total)}</span></h2><span class="muted sm">Вся кампания</span></div>`+
+   (review.rows.length?uxTable([['Контакт'],[esc(review.subject_label),'info'],['Этап','extra'],['Начало'],['']],review.rows.map(r=>[uxCompany(r),esc(r.subject||'—'),esc(r.stage||'—'),esc(uxLocal(r.started_at,timezone)),uxBtn('attempt',r.attempt_id,'Открыть','right','txtbtn')])):'<p>Все результаты разобраны</p>')+
+   `<div class="actions ux-more">${btn('ux-review','Все на проверке','filter')}${btn('ux-all','Все результаты','arrow')}${btn('refresh','Обновить','retry')}</div>`;
+ const values=`<details class="ux-measures"><summary>${statLabels[S.uxMetric]} по дням</summary><div class="scroll"><table><thead><tr><th>Дата</th><th>${statLabels[S.uxMetric]}</th><th>Дата сравнения</th><th>Было</th></tr></thead><tbody>${current.series[series].map((n,i)=>`<tr><td>${uxBtn('ux-day',i,uxLabel(uxDate(current.start,i),true),'','txtbtn')}</td><td>${fmt(n,S.uxMetric)}</td><td>${uxLabel(uxDate(previous.start,i),true)}</td><td>${fmt(previous.series[series][i],S.uxMetric)}</td></tr>`).join('')}</tbody></table></div></details>`;
+ $('#overview').innerHTML=overview+(t.calls?'':'<p class="tip">За выбранный период звонков нет</p>')+latest+business+values+pending;
+ draw();
+}
+document.addEventListener('change',e=>{
+ if(e.target.id==='days'){S.uxDays=Number(e.target.value);void loadOverview();}
+ if(e.target.id==='ux-goal'){S.uxGoal=e.target.value;void loadOverview();}
+});
+async function uxStatsAction(act,id){
+ if(act==='ux-resetgoal'){S.uxGoal='';return void loadOverview();}
+ if(!overviewData)return;
+ const {current,timezone}=overviewData;
+ if(act==='ux-day'){
+   const day=uxDate(current.start,Number(id));
+   return navigate(()=>Object.assign(S,{page:3,tab:'journal',uxDay:{day,tz:timezone},uxSearch:'',uxStatus:'',uxPage:0,contact:null,job:null,selected:[]}));
+ }
+ if(act==='ux-metric'){
+   S.uxMetric=Number(id);showOverview();
+   $(`.metric[data-id="${id}"]`).focus({preventScroll:true});
+   if(Number(id)>=4)$('#plot').scrollIntoView({block:'center'});
+   return;
+ }
+ const t=current.totals;
+ dialog('Как считаются показатели',`<div class="ux-help"><p>Учитываем начатые попытки за полные дни в часовом поясе ${esc(timezone)}. Звонок через полночь относится ко дню начала.</p>
+ <p>Доля ответов — ${num(t.answered)} ответов из ${num(t.calls)} звонков. Средний разговор рассчитан от ответа до завершения по ${num(t.measured)} измерениям.</p>
+ <p>Конверсия показывает долю достигших выбранного этапа среди ${num(t.eligible)} ответов с подходящим итогом. Перезвоны учитываются по согласованному времени, отказы — по реестру.</p>
+ <p>Сравниваем с предыдущими ${S.uxDays} днями. Для долей показываем разницу в процентных пунктах. Прочерк означает, что значения или базы для сравнения нет.</p>
+ <p>Без итога · ${num(t.missing_results)}. Некорректная длительность · ${num(t.invalid_durations)}.</p></div>`);
+}
+
+function draw(){
+ const plot=$('#plot');if(!plot||!overviewData)return;
+ const w=plot.clientWidth,sm=w<=640,h=sm?166:215,l=sm?34:49,r=w-9,base=h-29,top=16;
+const {current,previous,days}=overviewData,metric=S.uxMetric,k=statKeys[metric];
+ const now=current.series[k],prev=previous.series[k];
+ const dates=[previous,current].flatMap(p=>Array.from({length:days},(_,i)=>uxLabel(uxDate(p.start,i))));
+ const peak=Math.max(0,...now,...prev);
+ const step=metric===2||metric===4?25:Math.max(1,Math.ceil(peak/4)),max=step*4;
+ const supplement=(p,i)=>metric===2?' ('+p.answered[i]+'/'+p.calls[i]+')':metric===4&&p.goal_hits[i]!=null?' ('+p.goal_hits[i]+'/'+p.eligible[i]+')':'';
+ const x=i=>l+(r-l)*i/(days-1),y=n=>base-(base-top)*n/max;
+const path=(a,fill=false)=>a.map((v,i)=>{
+   if(v==null)return '';
+   const start=a[i-1]==null,end=a[i+1]==null;
+   return (start?'M':'L')+x(i).toFixed(2)+','+y(v).toFixed(2)+(fill&&end?'V'+base+'H'+x(i-(a.slice(0,i).reverse().findIndex(n=>n==null)<0?i:a.slice(0,i).reverse().findIndex(n=>n==null)))+'Z':'');
+ }).join(' ');
+ const dots=(a,color)=>a.map((v,i)=>v!=null&&((a[i-1]==null&&a[i+1]==null)||i===days-1&&a===now)?`<circle cx="${x(i)}" cy="${y(v)}" r="${i===days-1?4:2.5}" fill="var(--${color})" stroke="var(--paper)" stroke-width="1.6"/>`:'').join('');
+ const lines=Array.from({length:5},(_,i)=>`<path d="M${l} ${y(i*step)}H${r}" fill="none" stroke="var(--edge)" ${i?'stroke-dasharray="3 4"':''}/><text x="0" y="${y(i*step)+4}">${fmt(i*step,metric)}</text>`).join('');
+ const ticks=sm?4:days===7?7:8;
+ const labels=Array.from({length:ticks},(_,j)=>{let i=Math.round((days-1)*j/(ticks-1));return `<text x="${x(i)}" y="${h-5}" text-anchor="${j===0?'start':j===ticks-1?'end':'middle'}">${dates[days+i]}</text>`}).join('');
+ plot.innerHTML=`<svg viewBox="0 0 ${w} ${h}" class="chart" style="height:${h}px" tabindex="0" role="button" aria-label="${statLabels[metric]} по дням. Стрелки выбирают день, Enter открывает журнал."><defs><linearGradient id="wash" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--line)" stop-opacity=".21"/><stop offset="1" stop-color="var(--line)" stop-opacity=".015"/></linearGradient></defs>${lines}${labels}
+ <path d="${path(prev)}" stroke="var(--sub)" stroke-opacity=".85" stroke-width="1.5" stroke-dasharray="4.5 5" class="plotline"/>
+ <path d="${path(now,true)}" fill="url(#wash)"/>
+ <path d="${path(now)}" stroke="var(--line)" class="plotline" stroke-width="2.25"/>
+ ${dots(now,'line')}${dots(prev,'sub')}
+ <g id="pointer" opacity="0"><path y="0" stroke="var(--sub)" stroke-dasharray="3 3"/><circle fill="var(--line)" stroke="var(--paper)" stroke-width="2" r="5"/></g></svg><div class="tooltip" aria-live="polite" hidden></div>`;
+ const svg=plot.querySelector('svg'),point=$('#pointer'),tip=$('.tooltip');let idx=days-1;
+ function show(i){idx=Math.max(0,Math.min(days-1,i));let pos=x(idx);point.setAttribute('opacity','1');point.children[0].setAttribute('d','M'+pos+' '+top+'V'+base);point.children[1].setAttribute('cx',pos);point.children[1].setAttribute('cy',y(now[idx]));point.children[1].setAttribute('opacity',now[idx]==null?'0':'1');tip.hidden=false;
+ tip.innerHTML=`<div class="between"><span class="accent">${dates[days+idx]}</span><b>${fmt(now[idx],metric)}${supplement(current.series,idx)}</b></div><div class="between muted"><span>${dates[idx]}</span><b>${fmt(prev[idx],metric)}${supplement(previous.series,idx)}</b></div><div class="xs muted" style="margin-top:7px">Открыть журнал →</div>`;tip.style.left=Math.max(0,pos+172<w?pos+10:pos-164)+'px'}
+ function hide(){tip.hidden=true;point.setAttribute('opacity','0')}
+ const position=e=>Math.round((e.clientX-svg.getBoundingClientRect().left-l)/(r-l)*(days-1));
+ svg.onpointermove=e=>show(position(e));svg.onpointerleave=hide;svg.onblur=hide;svg.onfocus=()=>show(idx);svg.style.cursor='pointer';
+ const openDay=()=>task(()=>uxStatsAction('ux-day',idx));
+ svg.onclick=e=>{show(position(e));openDay()};
+ svg.onkeydown=e=>{if(['ArrowRight','ArrowLeft','Enter',' '].includes(e.key))e.preventDefault();if(e.key==='ArrowRight')show(idx+1);if(e.key==='ArrowLeft')show(idx-1);if(e.key==='Enter'||e.key===' ')openDay();if(e.key==='Escape')hide()}
+}
+window.addEventListener('resize',draw);
+
 task(()=>reload(query.get('manager'),query.get('campaign')));
