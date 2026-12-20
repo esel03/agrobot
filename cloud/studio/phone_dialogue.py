@@ -993,7 +993,13 @@ class PhoneDialogue:
                 self._speed_choice=choice
                 reply = choice.text if choice else generate(self.studio._llm.backend, request, stop)
                 self._current()
-                wav = self._speak(reply)
+                if choice and choice.audio and self._spare and choice.valid():
+                    wav=self._spare.wav(choice.audio)
+                    self._said=reply
+                    if self._synthetic_observer:
+                        self._synthetic_observer(reply)
+                else:
+                    wav = self._speak(reply)
                 self._outgoing = self.individual.stage_free(reply)
             except ValueError as exc:
                 if self.speed.enabled or self.speed._mark:

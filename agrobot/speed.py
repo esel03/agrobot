@@ -136,6 +136,8 @@ class Speed:
             self.before_draft=context.get('draft') if isinstance(context,dict) else None
             if self.draft and not self.draft.answer:
                 self._drop('not_ready')
+            elif self.draft and not self.draft.audio and self.flags.get('audio'):
+                self.note('miss',candidate=self.draft.id,reason='audio_not_ready')
             self._final = (rev,pair)
             return True
 

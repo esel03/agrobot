@@ -50,7 +50,8 @@ def exercise(folder,layers,*,audio=False):
     synth=studio.preview_voice(profile)
     outputs=[]
     try:
-        for i,line in enumerate(PHRASES):
+        for i in (2,0,1):
+            line=PHRASES[i]
             mode='active' if i<2 else 'observe'
             configure(q.dual,cid,'studio',mode=mode,partial=True,text=True,audio=audio)
             d=dialogue(mapping,cid)

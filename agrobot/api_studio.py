@@ -396,7 +396,7 @@ class _PreviewVoice:
         text=_text(text,300)
         store=self.studio._spares
         if self.name not in store:
-            from piper_tts import PiperVoice
+            from .line_piper import load_private
             path,weights,config=self.studio._voice_files[self.name]
             with path.open('rb') as f:
                 if hashlib.file_digest(f,'sha256').hexdigest()!=weights:
@@ -404,7 +404,7 @@ class _PreviewVoice:
             if hashlib.sha256(Path(str(path)+'.json').read_bytes()).hexdigest()!=config:
                 raise StudioUnavailable
             store.clear()
-            store[self.name]=PiperVoice.load(str(path))
+            store[self.name]=load_private(path)
         if stop.is_set():
             return None
         with io.BytesIO() as data:
