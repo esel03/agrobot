@@ -42,7 +42,8 @@ def bind_speed(flow, who, speech, dialogue, dual, *, mark=None, limits=None):
     if speech.live_prefix is not None:
         speech.live_prefix.enabled = lambda: (line.speed.enabled and
             (line.speed.flags.get('partial') or line.speed.flags.get('adaptive')))
-    line.prime()
+    if not line.prime() and line.synth is not None and flow.individual is not None:
+        line.synth.warm(line.speed)
     return line.speed
 
 
@@ -79,7 +80,7 @@ class Engine:
         if not (mapped and self.synth and self.speed.enabled and self.speed.flags.get('plan')):
             return
         try:
-            speed_draft.prime(self.speed, mapped.dialogue, self.synth, **self._args())
+            return speed_draft.prime(self.speed, mapped.dialogue, self.synth, **self._args())
         except Exception:
             self.speed.note('miss',reason='map_unavailable')
 

@@ -517,6 +517,12 @@ class SpeechSession:
             self._timers.voice_activity(now)
             self._fail('invalid_vad', now, out)
             return
+        if not voiced and t.speech and self.live_prefix is not None and self.speed is not None:
+            # Protect a continuing low-energy voiced tail without letting an
+            # isolated weak frame start a turn or confirm delivery.
+            from .voice_tail import weak_voice
+            if self.speed.speed.mode == 'active' and weak_voice(frame.pcm):
+                voiced = True
         self._speech_event(out, 'vad', now, sequence=frame.sequence, voiced=voiced)
         tail = t.flushed or t.turn_id in self._finals
         if voiced and (not t.speech or (tail and not t.tail_started)):

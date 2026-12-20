@@ -1,9 +1,12 @@
 """Private, one-thread Piper for speculative PCM. No access to audio transport."""
 from dataclasses import asdict
+from threading import BoundedSemaphore, Thread
 
 from .audio_frames import FRAME_BYTES, SLIN16, decode_frame, encode_frame
 from .dual import digest
 from .voice_experiment_models import _Piper
+
+_WARM = BoundedSemaphore(1)
 
 
 def backend(tts):
@@ -54,6 +57,34 @@ class PrivateVoice:
     @property
     def voice_key(self):
         return voice_key(backend(self.tts))
+
+    def warm(self, speed):
+        """One opportunistic load for the process. No phrase, PCM or wait queue."""
+        live = self.current
+        if (not speed.enabled or not speed.flags.get('audio') or not speed.budget
+                or live.reserve is not None or live.lock.locked() or not _WARM.acquire(False)):
+            return
+        revision = speed.flags.get('revision')
+        def prepare():
+            try:
+                if not live.reserve_lock.acquire(False):
+                    return
+                try:
+                    if live.reserve is None and not live.lock.locked() and speed.enabled:
+                        voice = _Piper(live.path, private=True)
+                        if (speed.enabled and speed.flags.get('revision') == revision
+                                and voice_key(voice) == self.voice_key):
+                            live.reserve = voice
+                finally:
+                    live.reserve_lock.release()
+            except Exception:
+                speed.note('miss',reason='voice_unavailable')
+            finally:
+                _WARM.release()
+        try:
+            Thread(target=prepare,daemon=True,name='private-voice-load').start()
+        except RuntimeError:
+            _WARM.release()
 
     def __call__(self, text, stop):
         live = self.current
