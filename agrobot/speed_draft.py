@@ -77,7 +77,7 @@ def state(d,script=None,sources=None):
         return digest([d.channel,d.session,d.scope,d.plan,d.card,d.version,
                        list(d.queue.items()), list(d.pending.items()),list(d.recheck.items()),
                        sorted(d.deferred,key=str),list(d.attempts.items()),d.stopped,
-                       d.closed,d._played,d._interrupted,_question(d._selected),
+                       d.closed,d._played,d._interrupted,None if d.free else _question(d._selected),
                        len(d.turns), d.deliveries[-1:], script,sources])
 
 
@@ -203,8 +203,8 @@ def take(speed,dialogue,text,script=None,sources=None):
                 or str(d.turns[-1]['turn_id'])!=str(speed._turn)):
             return None
         q=d.selected
-        result=None
-        if q and not q['fields'] and speed.before_map and speed.map_state==speed.before_map:
+        result=_semantic(speed,d,text,script)
+        if not result and q and not q['fields'] and speed.before_map and speed.map_state==speed.before_map:
             record=d.queue.get((q['path'],q['item_id']))
             k=digest([record,_question(q)])
             entry=speed.map.get(k)
@@ -217,12 +217,134 @@ def take(speed,dialogue,text,script=None,sources=None):
         if speed.mode!='active':
             speed.note('candidate_discarded',candidate=entry.id,source=source,reason='observe')
             clear_map(speed)
+            speed._drop('observe')
             return None
         after=state(d,script,sources)
         def current():
-            return (state(d,script,sources)==after and speed.synth is not None
-                    and speed.synth.voice_key==entry.voice)
+            if d.free and d.selected and d.selected['text']!=reply:
+                return False
+            return (state(d,script,sources)==after and
+                    (source=='early_text' or speed.synth is not None and speed.synth.voice_key==entry.voice))
         choice=Choice(entry.id,source,reply,entry.audio,entry.expires,entry.voice,current)
         speed.selected=choice
+        if speed.draft is not None:
+            speed.draft.clear()
+            speed.draft=None
+            speed._stable=None
         clear_map(speed)
         return choice
+
+
+_QWEN=BoundedSemaphore(1)
+
+
+def _effect(d):
+    # Citation offsets and generated UUIDs may differ between prefix and final.
+    # Compare business values, versions, obligations and the entire action, not those transport IDs.
+    return digest([d.scope,d.plan,d.card,d.version,d.stopped,d.closed,d.free,
+                   list(d.queue.items()), list(d.recheck.items()),sorted(d.deferred,key=str),
+                   list(d.attempts.items()),[(k,v['value'],v['unit'],v['version']) for k,v in d.pending.items()],
+                   [(c['field'],c['item_id'],c['version'],c['value'],c.get('unit'),c['status'])
+                    for c in d.changes],d._choose()])
+
+
+def builder(dialogue,text,backend,script=None,sources=None):
+    """Produce a capability-limited calculation. No .final, review, tool or transport call."""
+    if dialogue is None or backend is None:
+        return None
+    d=dialogue
+    with d.lock:
+        if d.closed or d.stopped or d._selected:
+            return None
+        before=state(d,script,sources)
+        copy=_copy(d)
+        rules,refs=deepcopy(script or {}),deepcopy(sources or [])
+    def compute(stop):
+        from .dual_dialogue import approved_reply
+        from .dual_free import prepare,generate
+        from .dual_quotes import words,_COMMAND,_FORBID
+        if not text or not text.isprintable() or _COMMAND.search(text) or _FORBID.search(words(text)):
+            raise ValueError('unsafe_intent')
+        # A local projection, never a business final. Placeholder revisions stay on this copy.
+        turn=dict(turn_id=uuid4().hex,number=len(copy.turns)+1,revision=0,role='subscriber',text=text)
+        copy._reselected=copy._quiet=False
+        copy._mentions_by_turn={}
+        copy._focus=(copy._played['path'],copy._played['item_id']) if copy._played else None
+        copy._apply_local(turn)
+        if stop.is_set() or copy.stopped:
+            raise ValueError('cancelled')
+        q=copy._choose()
+        if copy.free:
+            request=prepare(copy,text,rules)
+            # Only local, already approved excerpts. No source lookup or external reads.
+            if isinstance(refs,list):
+                excerpts=[r['excerpt'][:300] for r in refs if type(r) is dict and r.get('approved') is True
+                          and type(r.get('excerpt')) is str and not _COMMAND.search(r['excerpt'])]
+                if excerpts:
+                    request['references']=excerpts[:3]
+            reply=generate(backend,request,stop)
+        elif q:
+            approved=dict(q,id=digest([copy.scope,q])[:24])
+            reply=approved_reply(backend,approved,copy.plan['profile'],rules,text,stop)['text']
+            if reply!=q['text']:
+                raise ValueError('unapproved_question')
+        else:
+            raise ValueError('no_action')
+        return dict(text=reply,before=before,after=_effect(copy),question=q,
+                    kind='free' if copy.free else 'question')
+    return compute
+
+
+def start(speed,build,synth):
+    if not (speed.budget and speed.flags.get('text') and build and
+            speed.runs<=speed.budget['restarts'] and speed._stable):
+        return
+    if not _QWEN.acquire(blocking=False):
+        speed.note('miss',reason='qwen_busy')
+        return
+    speed.runs+=1
+    entry=Entry(speed.budget['ttl_ms'],synth.voice_key if synth else None,candidate=speed._stable['id'])
+    speed.draft=entry
+    if synth:
+        speed.synth=synth
+    tags=dict(candidate=entry.id,turn=speed._turn)
+    def generate():
+        try:
+            if not entry.live():
+                return
+            speed.note('qwen_start',**tags)
+            answer=build(entry.stop)
+            speed.note('qwen_end',**tags)
+            with speed.lock:
+                if not entry.live() or speed.draft is not entry or speed._final is not None:
+                    return
+                entry.answer=answer
+        except Exception:
+            speed.note('miss',reason='generation_failed',**tags)
+        finally:
+            _QWEN.release()
+    try:
+        Thread(target=generate,daemon=True,name='private-answer').start()
+    except Exception:
+        _QWEN.release()
+        entry.clear()
+        speed.draft=None
+
+
+def _semantic(speed,d,text,script):
+    from .dual_free import prepare,validate
+    e=speed.draft
+    if not e or not e.live() or not e.answer or not speed._stable or speed._stable['id']!=e.id:
+        return None
+    a=e.answer
+    if a['before']!=speed.before_draft or a['after']!=_effect(d):
+        return None
+    if d.free and a['kind']=='free' and not d.selected:
+        try:
+            validate(a['text'],prepare(d,text,script))
+        except ValueError:
+            return None
+    elif (a['kind']!='question' or not d.selected or _question(d.selected)!=a['question']
+          or d.selected['text']!=a['text']):
+        return None
+    return e,'early_text',a['text']

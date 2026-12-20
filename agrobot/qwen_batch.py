@@ -45,6 +45,8 @@ class BatchedDecoder:
         self.closed = False
         self.peak_sequences = 0
         self.multi_steps = 0
+        self._running = 0
+        self._background = None
         self.thread = Thread(target=self._serve, name='qwen-batch', daemon=True)
         self.thread.start()
         atexit.register(self.close)
@@ -62,6 +64,12 @@ class BatchedDecoder:
         with self.condition:
             if self.closed:
                 raise RuntimeError('Qwen decoder stopped')
+            if getattr(stop,'speculative',False):
+                if self.waiting or self._running:
+                    return None
+                self._background = stop
+            elif self._background is not None:
+                self._background.set()
             if len(self.waiting) >= MAX_WAITING:
                 raise RuntimeError('Qwen queue full')
             self.waiting.append(work)
@@ -83,7 +91,11 @@ class BatchedDecoder:
         job = active[slot]
         if not self.ll.llama_memory_seq_rm(self.mem, slot, -1, -1):
             raise RuntimeError('KV slot could not be released')
-        active.pop(slot)
+        with self.condition:
+            active.pop(slot)
+            self._running = len(active)
+            if job.stop is self._background:
+                self._background=None
         if job.sampler:
             self.ll.llama_sampler_free(job.sampler)
         if error is not None:
@@ -174,6 +186,7 @@ class BatchedDecoder:
                             break
                         if slot not in active:
                             active[slot] = self.waiting.popleft()
+                            self._running = len(active)
                 for slot, job in list(active.items()):
                     if job.cancelled():
                         self._finish(active, slot)

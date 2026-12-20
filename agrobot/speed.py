@@ -24,6 +24,8 @@ class Speed:
         from .speed_draft import limits as validated
         self.budget = validated({} if limits is None else limits)
         self.map = {}
+        self.draft = self.before_draft = None
+        self.runs = 0
         self.map_state = self.before_map = self.synth = self.selected = None
         self._turn = self._last = self._final = self._stable = self._permit = None
         self._finished = set()
@@ -81,7 +83,7 @@ class Speed:
                 return False
             self.invalidate('new_speech')
             self._turn = turn
-            self._tries = 0
+            self.runs = self._tries = 0
             self._rev = self._chunk = -1
             return True
 
@@ -89,6 +91,9 @@ class Speed:
         return digest([self._identity,self.flags.get('revision'),context])
 
     def _drop(self, reason):
+        if self.draft is not None:
+            self.draft.clear()
+            self.draft=None
         if self._stable is not None:
             self.note('candidate_discarded',candidate=self._stable['id'],reason=reason)
             self._stable = None
@@ -115,6 +120,8 @@ class Speed:
                 return False
             self._stable = dict(id=uuid4().hex,pair=pair,origin=rev,latest=rev)
             self.note('stable',candidate=self._stable['id'],revision=rev)
+            from .speed_draft import start
+            start(self,build,synth)
             return True
 
     def final(self,turn,rev,text,context):
@@ -126,6 +133,9 @@ class Speed:
             pair = digest(text),self._signature(context)
             if self._stable and (self._stable['pair']!=pair or self._stable['latest']!=self._rev):
                 self._drop('final_changed')
+            self.before_draft=context.get('draft') if isinstance(context,dict) else None
+            if self.draft and not self.draft.answer:
+                self._drop('not_ready')
             self._final = (rev,pair)
             return True
 

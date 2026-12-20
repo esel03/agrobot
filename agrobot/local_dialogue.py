@@ -823,16 +823,33 @@ class DialogueSession:
         self._accept_final(final, identity)
         self._active = work
         cap = self._llm.capabilities()
-        self._record(work, 'generate', llm=cap)
         if not cap['available']:
             return await self._abort(work, cap['reason'])
+        # An authorized semantic draft is another input to the live validators.
+        # It never wins against an application-owned reference or clarification.
+        individual = self._individual
+        mapped = individual is not None and (free_turn or not individual.dialogue.free)
+        choice = self._line_speed.take(work) if mapped and self._line_speed is not None else None
+        answer = None
+        if choice and choice.source in ('early_text','semantic_audio') and choice.valid():
+            if free_turn:
+                answer = dict(kind='free', question_id=None, text=choice.text, references=[])
+            elif (work.question and work.selection and work.question['text'] == choice.text
+                  and individual.dialogue.selected and
+                  individual.dialogue.selected['id'] == work.selection.question_id):
+                answer = dict(kind='question', question_id=work.selection.question_id,
+                              text=choice.text, references=[])
+            if answer is not None:
+                work.choice = choice
         try:
             async with asyncio.timeout(self._timeout):
-                if self._individual is None or self._individual.dialogue.free and not free_turn:
-                    answer = await self._run(work, 'llm', self._llm.generate, deepcopy(request), work.stop)
-                else:
-                    answer = await self._run(work, 'llm', self._individual.generate,
-                                             self._llm.backend, deepcopy(request), work.stop)
+                if answer is None:
+                    self._record(work, 'generate', llm=cap)
+                    if mapped:
+                        answer = await self._run(work, 'llm', individual.generate,
+                                                 self._llm.backend, deepcopy(request), work.stop)
+                    else:
+                        answer = await self._run(work, 'llm', self._llm.generate, deepcopy(request), work.stop)
         except asyncio.CancelledError:
             await self._abort(work, 'cancelled')
             raise
@@ -853,13 +870,10 @@ class DialogueSession:
                 return await self._abort(work,'unsupported_answer')
         elif not _supported(answer, request, state) or (work.selection and answer['kind'] != 'question'):
             return await self._abort(work, 'unsupported_answer')
-        if self._line_speed is not None and self._individual is not None and not free_turn:
-            # First validate the live answer and exact permitted question. A map
-            # entry replaces only its PCM, never question selection or evidence.
-            choice = self._line_speed.take(work)
-            if (choice is not None and choice.source == 'map' and choice.audio
-                    and choice.text == answer['text'] and answer['kind'] == 'question'):
-                work.choice = choice
+        # A map entry replaces PCM only after the normal Qwen question check.
+        if (choice and choice.source == 'map' and choice.audio and choice.valid()
+                and choice.text == answer['text'] and answer['kind'] == 'question'):
+            work.choice = choice
         work.draft = address | answer
         self._record(work, 'draft_checked', references=answer['references'], question_id=answer['question_id'])
         return dict(status='proposed', reason=None, draft=deepcopy(work.draft))

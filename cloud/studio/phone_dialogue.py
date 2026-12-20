@@ -307,7 +307,13 @@ class PhoneDialogue:
             if result is None or self._stream_turn != turn or self._closed.is_set():
                 return
             text,confidence = result
-            self.speed.partial(turn,number,number,text,self.speed_context())
+            from agrobot.speed_draft import builder
+            d=self.individual
+            build=None
+            if (self.speed.flags.get('text') and d is not None and text
+                    and not _PRIVATE.search(text) and not _IS_BOT.search(_spoken_key(text))):
+                build=builder(d,text,self.studio._llm.backend,self.view['blocks']['dialogue'])
+            self.speed.partial(turn,number,number,text,self.speed_context(),build,self._spare)
         except Exception:
             self.speed.note('miss',reason='prefix_unavailable')
 
@@ -416,7 +422,8 @@ class PhoneDialogue:
 
     def goodbye(self):
         self.last_kind, self.last_count = 'goodbye', 0
-        return self._speak('Спасибо за разговор. До свидания!')
+        from agrobot.dual_free import GOODBYE
+        return self._speak(GOODBYE)
 
     def _retry(self, message):
         self.last_origin = 'technical'
@@ -916,8 +923,13 @@ class PhoneDialogue:
                 return self.goodbye(), True
             from agrobot.dual_dialogue import approved_reply
             self._current()
-            reply = approved_reply(self.studio._llm.backend, q, self.view['profile'],
-                                   self.view['blocks']['dialogue'], text, stop)
+            from agrobot.speed_draft import take
+            choice=take(self.speed,self.individual,text,self.view['blocks']['dialogue'])
+            if choice and choice.source!='map' and choice.text==q['text']:
+                reply=dict(question_id=q['id'],text=choice.text)
+            else:
+                reply = approved_reply(self.studio._llm.backend, q, self.view['profile'],
+                                       self.view['blocks']['dialogue'], text, stop)
             self._current()
             if reply != dict(question_id=q['id'], text=q['text']) or self.individual.selected != q:
                 raise Conflict('Вопрос изменился до озвучивания')
@@ -925,9 +937,7 @@ class PhoneDialogue:
                 continue
             # This exception to the public price-text restriction is internal and
             # limited to a readback from a scoped quote or an approved prior value.
-            from agrobot.speed_draft import take
-            choice=take(self.speed,self.individual,text,self.view['blocks']['dialogue'])
-            self._speed_choice=None
+            self._speed_choice=choice if choice and choice.source=='early_text' else None
             if (choice and choice.text==q['text'] and choice.audio and self._spare
                     and not re.search(r'₽|\bрубл[а-яё]*\b|\bруб[./]|за тонну.*\d|Свободных единиц|По данным склада',
                                       q['text'],re.I)):
@@ -978,7 +988,10 @@ class PhoneDialogue:
             self._generation_stop = stop = Event()
             try:
                 request = prepare(self.individual, text, self.view['blocks']['dialogue'])
-                reply = generate(self.studio._llm.backend, request, stop)
+                from agrobot.speed_draft import take
+                choice=take(self.speed,self.individual,text,self.view['blocks']['dialogue'])
+                self._speed_choice=choice
+                reply = choice.text if choice else generate(self.studio._llm.backend, request, stop)
                 self._current()
                 wav = self._speak(reply)
                 self._outgoing = self.individual.stage_free(reply)

@@ -103,8 +103,7 @@ class Engine:
                         llm=self.dialogue._llm.capabilities(),
                         sources=digest(view.get('references', [])))
         if mapped is not None:
-            versions.update(
-                            current_card=mapped.dialogue.scope['card'],
+            versions.update(current_card=mapped.dialogue.scope['card'],
                             draft=speed_draft.state(mapped.dialogue, **self._args()))
         return versions
 
@@ -114,7 +113,16 @@ class Engine:
             self.turn = turn if self.speed.begin(turn) else None
         elif turn is not None and turn == self.turn:
             if kind == 'partial':
-                self.speed.partial(turn, event['revision'], event.get('chunk'), event['text'], self._context())
+                build = None
+                mapped = self.flow.individual
+                if mapped is not None and self.speed.flags.get('text'):
+                    try:
+                        build = speed_draft.builder(mapped.dialogue, event['text'],
+                                            self.dialogue._llm.backend, **self._args())
+                    except Exception:
+                        self.speed.note('miss',reason='copy_unavailable')
+                self.speed.partial(turn, event['revision'], event.get('chunk'), event['text'],
+                                   self._context(), build=build, synth=self.synth)
             elif kind == 'final':
                 # Revoked privileges cannot be reinstated by a later reenabling.
                 # The sole business final remains authoritative, even on revocation.
@@ -150,8 +158,8 @@ class Engine:
             if mapped and not mapped.dialogue.free and mapped.dialogue.before_audio():
                 work.reselect = True
                 return False
-            if work.choice is not None and (not self.synth or work.choice.voice != self.synth.voice_key
-                    or work.choice.expires <= monotonic_ns() or not work.choice.valid()):
+            if work.choice is not None and (work.choice.expires <= monotonic_ns() or not work.choice.valid()
+                    or work.choice.audio and (not self.synth or work.choice.voice != self.synth.voice_key)):
                 work.reselect = True
                 return False
             work.token = self.speed.authorize(work.final['turn_id'], *work.key,

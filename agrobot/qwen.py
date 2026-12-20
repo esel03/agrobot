@@ -29,6 +29,18 @@ def load_qwen(path, *, gpu_layers=0):
 
 
 def _prompt(request, *, compact=False):
+    if request.get('_free_speech') is True:
+        # Keep the caller in the actual user turn. Context is reference data,
+        # not a user message or another participant to impersonate.
+        reference = {k:v for k,v in request.items() if k not in
+                     ('task','_free_speech','instruction','final','_profile_budget') and v}
+        facts = json.dumps(reference,ensure_ascii=False,separators=(',',':'))
+        text = request['final']
+        if any(m in facts or m in text for m in ('<|','|>')):
+            raise ValueError('reserved control tokens')
+        system='Контекст разговора (справочные данные): '+facts+'\n'+request['instruction']
+        return (f'<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n'
+                '<|im_start|>assistant\n<think>\n\n</think>\n\n').encode()
     system = request['instruction']
     user = json.dumps({k: v for k, v in request.items() if k != 'instruction'},
                       ensure_ascii=False, separators=(',', ':') if compact else None)
@@ -68,6 +80,7 @@ class _Qwen:
         self.configuration = path, layers
         self._lock = Lock()
         self._batched = bool(layers)
+        self._spare = None
         if self._batched:
             from .qwen_batch import BatchedDecoder
             self._llama = BatchedDecoder(path, layers)
@@ -116,17 +129,27 @@ class _Qwen:
             result = self._llama.create_completion(prompt=tokens, max_tokens=_OUTPUT_TOKENS,
                                                    grammar=grammar, stop=stop)
         else:
-            while not stop.is_set():
-                if self._lock.acquire(timeout=.02):
-                    break
+            spare = getattr(stop,'speculative',False)
+            if spare:
+                if not self._lock.acquire(blocking=False):
+                    return None
+                self._spare=stop
             else:
-                return None
+                while not stop.is_set():
+                    active=getattr(self,'_spare',None)
+                    if active is not None:
+                        active.set()
+                    if self._lock.acquire(timeout=.02):
+                        break
+                else:
+                    return None
             try:
                 if stop.is_set():
                     return None
                 result = self._llama.create_completion(prompt=tokens, temperature=0, max_tokens=_OUTPUT_TOKENS,
                     grammar=grammar, stop=['<|im_end|>'], stopping_criteria=self._criteria([lambda *_: stop.is_set()]))
             finally:
+                self._spare=None
                 self._lock.release()
         if result is None or stop.is_set():
             return None
