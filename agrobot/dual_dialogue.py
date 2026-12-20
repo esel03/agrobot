@@ -24,6 +24,7 @@ _SLOTS = BoundedSemaphore(12)
 _KINDS = {'fact', 'correct', 'add_question', 'remove_question', 'new_item'}
 _KEYS = {'kind', 'field', 'item_alias', 'reason', 'question', 'value', 'unit', 'source', 'priority'}
 _INSTRUCTION = (
+    'turn_revision — версия опубликованной стенограммы после принятия очередной реплики. '
     'Верни объект {"actions":[]}. Для каждого предложения kind (fact, correct, new_item, '
     'add_question или remove_question), field (путь из запроса), item_alias (тот же псевдоним '
     'или null для одиночного поля), source с quote, start, end — точная цитата из text, '
@@ -510,7 +511,10 @@ class DualDialogue:
                     known.append(dict(field=path, item_alias=alias, value=value, unit=spec.get('unit')))
         if not (known or visible):
             return
-        payload = dict(plan_revision=self.scope['plan'], turn_revision=turn['revision'], turn_alias='t'+_key()[:12],
+        # Only accepted finals advance the externally visible transcript revision.
+        # ASR may have emitted a different number of interim frames for this exact
+        # publication. Its revision remains mandatory in the local ticket and key.
+        payload = dict(plan_revision=self.scope['plan'], turn_revision=turn['number'], turn_alias='t'+_key()[:12],
                        text=turn['text'], open=visible, known=known,
                        previous=[dict(turn_alias='t'+_key()[:12], text=t['text']) for t in self.turns[-3:-1]
                                  if not _COMMAND.search(t['text'])])
@@ -518,7 +522,8 @@ class DualDialogue:
                         options['revision'], monotonic() + options['timeout'], {v: k for k, v in aliases.items()},
                         allowed, options['shadow'],
                         dict(session=self.session, channel=self.channel, turn=turn['turn_id'],
-                             revision=turn['revision'], queue=self.queue_version, card=self.version),
+                             revision=turn['revision'], transcript_revision=turn['number'],
+                             queue=self.queue_version, card=self.version),
                         self._focus, deepcopy(self._mentions_by_turn), self._closed_event)
         return ticket, payload
 

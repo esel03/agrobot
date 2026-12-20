@@ -5,6 +5,7 @@ from time import monotonic_ns
 from uuid import uuid4
 
 from .dual import digest
+from . import speed_monitor
 from .speed_settings import read_settings, watch
 
 
@@ -57,7 +58,8 @@ class Speed:
 
     @property
     def enabled(self):
-        return not self._closed and self.flags.get('enabled') is True
+        return (not self._closed and self.flags.get('enabled') is True
+                and not speed_monitor.tripped(self._dual,self._campaign))
 
     @property
     def mode(self):
@@ -68,6 +70,7 @@ class Speed:
             data = dict(event=event,t_ns=monotonic_ns(),turn=self._turn)
             data.update(meta)
             self.counts[event] += 1
+            speed_monitor.record(self._dual,self._campaign,self._channel,event,meta.get('source'))
             # IDs used by the line can contain arbitrary input. Only ephemeral ordinals enter diagnostics.
             self.events.append({k:v for k,v in data.items() if k not in ('turn','response_id')})
             if self._mark:
@@ -149,7 +152,14 @@ class Speed:
                 try:
                     self._reset()
                 except Exception:
-                    self.counts['reset_failed'] += 1
+                    self._emergency('reset_failed')
+
+    def _emergency(self,reason):
+        # A detected local inconsistency is distinct from an unsolicited stale packet.
+        self.note('safety_stop',reason=reason)
+        self.flags=dict(mode='off',enabled=False)
+        speed_monitor.stop(self._dual,self._campaign)
+        self.invalidate('unsafe_delivery')
 
     def invalidate(self,reason='interrupt'):
         with self.lock:
@@ -171,6 +181,12 @@ class Speed:
                 return None
             self._tries += 1
             if current() is not True or self._turn != turn:
+                return None
+            # A different worker may have changed the policy without a local notification.
+            fresh=read_settings(self._dual,self._campaign,self._channel,self._caps,fast=True)
+            if not fresh.get('enabled') or fresh.get('revision')!=self.flags.get('revision'):
+                self.invalidate('policy')
+                self.flags=fresh
                 return None
             if choice is not None and (choice is not self.selected or self.mode!='active'
                         or choice.expires<=monotonic_ns() or not choice.valid()):
@@ -194,7 +210,7 @@ class Speed:
         # The same lock linearizes cancellation, the last local check and a bounded frame write.
         with self.lock:
             p = self._permit
-            if not p or token!=p['token'] or self._closed:
+            if not p or token!=p['token'] or not self.enabled:
                 return False
             stale = (not p['first'] and p['current'] and
                      (monotonic_ns()>=p['until'] or not p['current']()))
@@ -225,15 +241,20 @@ class Speed:
             self.note('first_sent',**p['tags'])
             return True
 
-    def receipt(self,token,kind):
+    def receipt(self,token,kind,*,apply=None):
         with self.lock:
             p = self._permit
-            if not p or p['token']!=token or monotonic_ns()>p['expires'] or self._closed:
+            if not p or p['token']!=token or monotonic_ns()>p['expires'] or not self.enabled:
                 return False
             if kind=='playback_aborted':
                 self.invalidate('aborted')
                 return True
             if not p.get('sent'):
+                return False
+            if kind!=('playback_done' if p['started'] else 'playback_started'):
+                return False
+            if apply is not None and not apply():
+                self._emergency('delivery_mismatch')
                 return False
             if kind=='playback_started' and not p['started']:
                 p['started']=True

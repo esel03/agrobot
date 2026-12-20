@@ -10,6 +10,7 @@ window.speedSettings=(()=>{
   const boxFor=(key,label,value)=>`<label class="check"><input type="checkbox" name="${key}" ${value?'checked':''}>${label}</label>`;
   function channel(key,data){
     const live=data.effective[key], requested=data.channels[key];
+    const c=data.counters?.[key]||{};
     return `<section data-speed-channel="${key}">
       <h3>${names[key]}</h3>
       <div class="speed-cap">${Object.entries(caps).map(([field,label])=>
@@ -19,6 +20,11 @@ window.speedSettings=(()=>{
       <div class="speed-now" data-speed-mode="${live.mode}"><b>Сейчас · ${modes[live.mode]}</b>
         ${live.enabled?`<ul>${Object.entries(features).filter(([k])=>live[k]).map(([,label])=>`<li>${label}</li>`).join('')}</ul>`:''}
         ${live.reasons.map(reason=>`<p>${esc(reason)}</p>`).join('')}</div>
+      ${c.safety_stop?'<p role="alert">Ускорение отключалось из-за ошибки воспроизведения. Перед включением проверьте канал.</p>':''}
+      ${Object.keys(c).length?`<details><summary>Диагностика процесса</summary>
+      <p>Обычный ответ · ${c.regular||0}. Вопросы карты · ${c.map||0}. Ранний текст · ${c.early_text||0}. Ранний звук · ${c.semantic_audio||0}.</p>
+      <p>Промахи · ${c.miss||0}. Отмены · ${c.candidate_discarded||0}. Воспроизведено полностью · ${c.playback_done||0}.</p>
+      <p>Счётчики очищаются при перезапуске и после часа без событий.</p></details>`:''}
     </section>`;
   }
   async function open(){

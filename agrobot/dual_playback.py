@@ -52,9 +52,12 @@ class PlaybackProof:
                 or type(mark.get('generation')) is not int or mark != self.marks[self.acks]):
             return False
         kind = ('playback_started', 'playback_done')[self.acks]
-        if self.gate and not self.gate[0].receipt(self.gate[1],kind):
-            return False
-        if not self.dialogue.playback(kind, self.question, self.response, generation=self.generation):
+        def confirm():
+            return self.dialogue.playback(kind,self.question,self.response,generation=self.generation)
+        if self.gate:
+            if not self.gate[0].receipt(self.gate[1],kind,apply=confirm):
+                return False
+        elif not confirm():
             return False
         self.acks += 1
         return True

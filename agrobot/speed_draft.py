@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from threading import BoundedSemaphore, Event, Lock, Thread, Timer
 from time import monotonic_ns
 from uuid import uuid4
+from weakref import finalize
 
 from .dual import digest
 from .dual_dialogue import DualDialogue
@@ -248,6 +249,11 @@ def take(speed,dialogue,text,script=None,sources=None):
                     (source=='early_text' or speed.synth is not None and speed.synth.voice_key==entry.voice))
         choice=Choice(entry.id,source,reply,entry.audio if source!='early_text' else None,
                       entry.expires,entry.voice,current)
+        # Transfer the reservation rather than releasing it while the selected
+        # clip may still be held by the transport or its first-frame check.
+        if choice.audio:
+            finalize(choice,_bytes,-len(choice.audio),_MAX)
+            entry.audio=None
         speed.selected=choice
         if speed.draft is not None:
             speed.draft.clear()

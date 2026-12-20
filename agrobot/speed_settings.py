@@ -7,6 +7,7 @@ from threading import RLock
 
 from .api_campaigns import Conflict
 from .dual import digest, encode
+from . import speed_monitor
 
 CHANNELS = ('engine', 'studio', 'browser')
 FLAGS = ('partial', 'plan', 'text', 'audio', 'adaptive')
@@ -75,7 +76,7 @@ def _effective(state, channel, capabilities):
     return out
 
 
-def read_settings(dual, campaign, channel, capabilities):
+def read_settings(dual, campaign, channel, capabilities, *, fast=False):
     """Report only features actually available to this running channel, including LOCAL_ONLY."""
     off = dict(_off(), enabled=False, revision='off', reasons=[])
     if dual is None or channel not in CHANNELS or not campaign:
@@ -84,6 +85,8 @@ def read_settings(dual, campaign, channel, capabilities):
         if not getattr(dual, '_speed_allowed', lambda: True)():
             return off
         with closing(dual.connect()) as db:
+            if fast:
+                db.execute('PRAGMA busy_timeout=0')
             db.execute('BEGIN')
             state = _load(db, dual, campaign)
         return _effective(state, channel, capabilities)
@@ -189,8 +192,12 @@ def install_speed(app, service, studio, dual):
             db.execute('BEGIN')
             state = _load(db, dual, cid)
         caps = {channel: capacity(channel) for channel in CHANNELS}
-        return dict(state, capabilities=caps,
-                    effective={key: _effective(state, key, caps[key]) for key in CHANNELS})
+        effective={key: _effective(state,key,caps[key]) for key in CHANNELS}
+        if speed_monitor.tripped(dual,cid):
+            effective={key:dict(_off(),enabled=False,reasons=['Аварийное отключение. Проверьте запись настроек.'])
+                       for key in CHANNELS}
+        return dict(state, capabilities=caps,effective=effective,
+                    counters={key:speed_monitor.report(dual,cid,key) for key in CHANNELS})
 
     @app.post(path)
     def update(cid: str, body: dict):
