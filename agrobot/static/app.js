@@ -772,12 +772,13 @@ function render(){
     if(v)url.searchParams.set(k,v);else url.searchParams.delete(k);
   }
   history.replaceState(null,'',url);
-  detachPhone();cancelOverview();renderHeader();
+  detachPhone();browserPhoneView?.detach();browserPhoneView=null;
+  cancelOverview();renderHeader();
     renderTree();
   if(!S.tree.managers.length) {
     root.innerHTML=`<section class="welcome"><div><div class="kicker">Голосовые кампании</div><h1>Создайте первого<br>ИИ-менеджера</h1>
       <p>Настройте голос, добавьте сценарий и подготовьте базу контактов для первой кампании.</p>
-      <div class="actions">${S.tree.studio.iphone?button("iphone-example","Открыть пример для звонка","phone","","primary"):""}${button('new-manager','Создать менеджера','plus','','primary large')}${button('templates','Шаблоны','file','','flat')}</div></div>
+      <div class="actions">${browserPhoneLink()}${S.tree.studio.iphone?button("iphone-example","Открыть пример для звонка","phone","","primary"):""}${button('new-manager','Создать менеджера','plus','','primary large')}${button('templates','Шаблоны','file','','flat')}</div></div>
       <div class="ux-voice">${wave()}</div></section>
       <section class="guide">${[['team','Определите роль','Выберите отрасль и представление менеджера.'],['file','Составьте сценарий','Задайте вопросы, поля карточки и правила.'],['phone','Подготовьте очередь','Проверьте контакты и расписание перед запуском.']].map(([g,title,t])=>`<div>${icon(g)}<h3>${title}</h3><p>${t}</p></div>`).join('')}</section>`;
     return;
@@ -785,11 +786,13 @@ function render(){
 if(!S.c){
     const profile=S.page===0;
     root.innerHTML=`${head(esc(S.manager.name),profile?formButtons():button('tree','Выбрать кампанию','team'),'Профиль ИИ-менеджера')}<div class="legacy">${profile?configuration():empty('Выберите кампанию','Откройте её в списке менеджеров или создайте новую.',button('new-campaign','Создать кампанию','plus',S.manager.id,'primary'))}</div>`;
+    if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
     if(S.tree.studio.iphone&&!S.tree.managers.some(m=>m.campaigns.length))root.insertAdjacentHTML('beforeend',button('iphone-example','Открыть пример для звонка','phone','','primary'));
     return;
   }
   root.innerHTML=(S.tree.studio.iphone?'<section class="iphone box row" id="iphone" aria-label="Звонок на iPhone"></section>':'')+[editorPage,queuePage,resultsUI,journalUI][S.page]();
   if(S.tree.studio.iphone)attachPhone();
+  else if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
   if(S.page===0)editorAfterRender();
   if(S.page===1)queueAfterRender();
   if(S.page===2&&S.mode==='home')void loadOverview();
@@ -820,7 +823,7 @@ function attachPhone(){
       ${button('iphone-example','Открыть пример для звонка','','','flat small')}</div></div></div>
     <div class="actions">${button('iphone-check','Проверить','refresh','','small flat','hidden')}
     ${button('iphone-start','Позвонить на iPhone','','','primary','disabled aria-haspopup="dialog"')}
-    ${button('iphone-stop','Завершить звонок','phone','','danger','hidden')}</div>`;
+    ${button('iphone-stop','Завершить звонок','phone','','danger','hidden')}${browserPhoneLink()}</div>`;
   const start=bar.querySelector('[data-act=iphone-start]'), stop=bar.querySelector('[data-act=iphone-stop]');
   const check=bar.querySelector('[data-act=iphone-check]'), hint=bar.querySelector('[role=status]');
   const example=bar.querySelector('.iphone-example');
@@ -926,9 +929,155 @@ function attachPhone(){
   }};
   void refresh();
 }
-window.addEventListener('pageshow',event=>{if(event.persisted)void phoneView?.refresh();});
+
+// Browser test calls are independent of queue runs and the physical iPhone.
+let browserPhoneView=null;
+function browserPhoneLink(){
+  return S.tree.studio?.browser_phone
+    ?`<a class="btn bp-link" href="/phone-test/" target="_blank" rel="noopener noreferrer" title="Открыть трубку в новой вкладке">${ic('phone')}Телефон-тест</a>`:'';
+}
+function browserPhonePanel(){
+  if(!S.tree.studio?.browser_phone)return '';
+  return `<section id="bp-panel" class="box bp-panel" aria-label="Звонки в браузер">
+    <div class="row"><div><strong>Браузерные звонки</strong><p id="bp-info" class="muted sm" role="status"></p></div>
+      <div class="actions">${button('browser-refresh','Обновить','refresh','','small flat')}
+        ${button('q-browser-call','Позвонить в браузер','phone','','','disabled aria-haspopup="dialog"')}</div></div>
+    <div id="bp-calls" aria-live="polite"></div></section>`;
+}
+function attachBrowserPhone(){
+  const panel=$('#bp-panel');
+  if(!panel)return;
+  const c=S.c,path=campaign('/browser-phone'),info=$('#bp-info'),calls=$('#bp-calls');
+  const start=panel.querySelector('[data-act=q-browser-call]');
+  const mounted=()=>panel.isConnected&&S.c===c;
+  let state,reader,timer,sending=false,lastRows='',error='';
+  const labels={ready:'Готов',offline:'Не в сети',busy:'Занят',blocked:'Запрет звонка',
+    ringing:'Идёт вызов',connected:'Разговор',completed:'Завершён',rejected:'Отклонён',
+    timeout:'Нет ответа',failed:'Ошибка',cancelled:'Отменён',disconnected:'Связь прервана'};
+  const active=data=>list(data?.calls).filter(v=>v.active);
+  function selection(){
+    if(!mounted())return;
+    const count=qSelected().length;
+    const ready=list(state?.contacts).filter(v=>v.status==='ready'&&S.checked.has(v.contact_id)).length;
+    start.disabled=sending||!c.published_version||!count;
+    const note=sending?'Ждём подтверждения…':error||state?.reason||(!c.published_version?'Сначала опубликуйте кампанию.':
+      !count?'Выберите контакты и подключите их номера в «Телефоне-тесте».':
+      state?`Готовы ${ready} из ${count} выбранных. Перед звонком проверим ещё раз.`:'Проверяем подключение трубок…');
+    if(info.textContent!==note)info.textContent=note;
+  }
+  function show(data){
+    if(!mounted())return;
+    if(!Array.isArray(data?.calls)||!Array.isArray(data.contacts)||!Number.isInteger(data.limit))
+      throw Error('Сервер не подтвердил состояние трубок.');
+    state=data;error='';selection();
+    const rows=[...active(data),...data.calls.filter(v=>!v.active).slice(0,3)].map(v=>
+      `<div class="row bp-call"><span class="time">${esc(v.phone)}</span>
+        <span class="sm ${v.active?'bp-live':'muted'}">${esc(labels[v.status]||'Нет данных')}${v.turns>0?' · Реплик — '+esc(v.turns):''}</span>
+        ${v.active?button('browser-stop','Завершить','',v.call_id,'danger small',`aria-label="Завершить звонок ${esc(v.phone)}"`):''}</div>`).join('');
+    if(lastRows!==rows){calls.innerHTML=rows;lastRows=rows;}
+    if(active(data).length)timer=setTimeout(()=>void refresh(),1800);
+  }
+  function detach(){
+    clearTimeout(timer);
+    reader?.abort();reader=null;
+  }
+  async function refresh(){
+    if(!mounted()||sending)return;
+    detach();
+    const ctrl=reader=new AbortController(),deadline=setTimeout(()=>ctrl.abort(),12000);
+    try{
+      const data=await api(path,'GET',undefined,false,ctrl.signal);
+      if(reader!==ctrl||!mounted())return;
+      show(data);
+      return data;
+    }catch(err){
+      if(reader!==ctrl||!mounted())return;
+      error='Состояние звонков неизвестно. '+err.message;
+      selection();
+      if(active(state).length)timer=setTimeout(()=>void refresh(),3500);
+    }finally{
+      clearTimeout(deadline);
+      if(reader===ctrl)reader=null;
+    }
+  }
+  async function send(suffix,body){
+    if(!mounted()||sending)return;
+    detach();sending=true;selection();
+    const ctrl=new AbortController(),deadline=setTimeout(()=>ctrl.abort(),25000);
+    try{
+      const data=await api(path+suffix,'POST',body,false,ctrl.signal);
+      sending=false;
+      show(data);
+    }catch(err){
+      // A missed response is not a reason to redial. Reconcile with GET only.
+      sending=false;
+      await refresh();
+      throw err;
+    }finally{clearTimeout(deadline);}
+  }
+  async function confirmCall(previous){
+    const values=previous?new FormData(previous):null;
+    if(previous)previous.querySelector('[type=submit]').disabled=true;
+    const data=await refresh();
+    if(!mounted()||(previous&&(!modal.open||!previous.isConnected)))return;
+    if(!data)throw Error(error||'Не удалось проверить подключение трубок.');
+    const selected=qSelected();
+    if(!selected.length)throw Error('Выберите контакты для звонка.');
+    if(!c.published_version||data.config_version!==c.published_version||
+      data.manager_version!==c.published_manager_version)
+      throw Error('Публикация изменилась. Обновите кампанию перед звонком.');
+    const byId=new Map(data.contacts.map(v=>[v.contact_id,v]));
+    const targets=selected.map(v=>byId.get(v.contact_id)||{...v,status:'offline'});
+    const ids=targets.filter(v=>v.status==='ready').map(v=>v.contact_id);
+    const limit=Math.min(3,data.limit),slots=Math.max(0,limit-active(data).length);
+    const reason=data.reason||(!ids.length?'Откройте «Телефон-тест» и подключите выбранные номера.':
+      !slots?'Все линии заняты. Дождитесь окончания разговора.':
+      ids.length>slots?`Свободных линий — ${slots}. Уменьшите выбор в списке контактов.`:'');
+    const sources=list(data.sources);
+    const source=c.published_source_id?sources.find(v=>v.id===c.published_source_id):
+      sources.length===1&&sources[0].id?sources[0]:null;
+    const manager=S.tree.managers.find(m=>m.id===c.published_manager_id)||S.manager;
+    const command_id=uuid();
+    dialog('Звонок в браузер',`<div class="bp-confirm">
+      <p>Ручной тест без оператора и без запуска очереди. Звонок поступит только на готовые трубки в браузере. Недоступные номера пропустим, повторного набора не будет.</p>
+      <dl>${pair('Кампания',esc(c.name))}${pair('Публикация',esc(data.config_version))}
+        ${pair('Менеджер',esc(manager.name)+' · версия '+esc(data.manager_version))}</dl>
+      <div class="row"><strong>Готовы ${ids.length} из ${selected.length}</strong>
+        ${button('browser-refresh','Обновить','refresh','','small flat')}</div>
+      <div class="bp-targets">${targets.map((v,i)=>`<div class="row bp-call">
+        <span>${esc(selected[i].enterprise)} <span class="time">${esc(v.phone)}</span></span>
+        <span class="${v.status==='ready'?'bp-live':'muted'}">${esc(labels[v.status]||'Недоступен')}</span></div>`).join('')}</div>
+      ${reason?`<p class="note">${esc(reason)}</p>`:`<p class="muted sm">Нажимая «Позвонить в браузер», вы подтверждаете звонок по опубликованной версии кампании. Одновременно доступно до ${limit} линий.</p>`}
+      ${source?`<label class="check"><input type="checkbox" name="price" value="${esc(source.id)}" ${values?.get('price')===String(source.id)?'checked':''}>Разрешаю назвать цены из прайса «${esc(source.name||source.id)}»</label>`:''}
+      ${data.stock?`<label class="check"><input type="checkbox" name="stock" ${values?.has('stock')?'checked':''}>Разрешаю проверить наличие на учебном складе без бронирования</label>`:''}
+    </div>`,'Позвонить в браузер',async(form,element)=>{
+      const current=qSelected();
+      if(reason||!mounted()||c.published_version!==data.config_version||c.published_manager_version!==data.manager_version||
+        current.length!==selected.length||selected.some((v,i)=>v.contact_id!==current[i].contact_id))
+        throw Error('Проверьте публикацию и выбранные контакты заново.');
+      element.querySelector('[type=submit]').disabled=true;
+      modal.close();
+      await send('',{command_id,confirm:true,config_version:data.config_version,
+        manager_version:data.manager_version,contact_ids:ids,
+        ...(source&&form.has('price')?{source_id:source.id}:{}),
+        ...(data.stock&&form.has('stock')?{check_stock:true}:{})});
+    });
+    modal.querySelector('[type=submit]').disabled=!!reason;
+  }
+  browserPhoneView={detach,selection,refresh,confirmCall,stop(id){
+    if(id&&active(state).some(v=>v.call_id===id))return send('/stop',{call_id:id});
+    return refresh();
+  }};
+  selection();
+  if(c.published_version)void refresh();
+}
+
+window.addEventListener('pageshow',event=>{
+  if(event.persisted){void phoneView?.refresh();void browserPhoneView?.refresh();}
+});
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden&&!modal.open)void phoneView?.refresh();
+  if(!document.hidden&&!modal.open&&!busy)void browserPhoneView?.refresh();
 });
 
 
@@ -1817,6 +1966,9 @@ async function handle(act,id,b) {
   if(act.startsWith('ed-'))return editorAction(act,id,b);
   if(act.startsWith('q-'))return queueAction(act,id,b);
   if(act.startsWith('ux-'))return shellAction(act,id,b);
+  if(act==='browser-refresh')return b?.closest('.bp-confirm')
+    ?browserPhoneView?.confirmCall(b.form):browserPhoneView?.refresh();
+  if(act==='browser-stop')return browserPhoneView?.stop(id);
   if(act==='iphone-example')return openPhoneExample();
   if(act==='iphone-check')return phoneView?.refresh();
   if(act==='iphone-start')return phoneView?.confirmCall();
@@ -2111,7 +2263,7 @@ const uxNav=()=>['ИИ-менеджеры и кампании','Телефони
 function renderHeader(){
  const dark=document.documentElement.dataset.theme==='dark',name=esc(S.c?.name||S.manager?.name||'Выбрать кампанию');
  const context=btn('tree',ic('cube','cube')+'<span class="ellipsis">'+name+'</span>'+ic('switch'),'','context toggle','aria-controls="sidebar" aria-expanded="false" aria-label="Выбрать кампанию. '+name+'"');
- const state=S.tree.studio?.dial||S.tree.studio?.iphone?ic('phone')+'Телефония':ic('off')+'Набор выключен';
+ const state=S.tree.studio?.dial||S.tree.studio?.iphone||S.tree.studio?.browser_phone?ic('phone')+'Телефония':ic('off')+'Набор выключен';
  $('header').innerHTML=`<div class="mast flex">${brand}<span class="vline desktop"></span><div class="desktop">${context}</div><div class="flex navbar"><span class="badge">${['127.0.0.1','localhost','[::1]'].includes(location.hostname)?'Локально':'Студия'}</span><span class="flex muted sm desktop">${state}</span><span class="vline desktop"></span>${S.c?btn('ux-sim','Тест разговора','wave','btn small desktop demo-invite'):''}${ib('ux-theme',dark?'Светлая тема':'Тёмная тема',dark?'sun':'moon')}${ib('ux-help','О студии','help','iconbtn desktop')}${ib('ux-menu','Разделы','menu','mobile iconbtn')}</div></div><div class="mobile mobilebar">${context}<span class="muted state">${state}</span></div><nav id="nav" class="nav" aria-label="Разделы">${uxNav()}</nav>`;
  $('meta[name=theme-color]').content=dark?'#090909':'#fafafa';
 }
@@ -2561,7 +2713,7 @@ function qSummary(){
 function qContactPane(){
   const contacts=qContacts();
   if(!contacts.length)return empty('Контактов пока нет','Загрузите файл или вставьте таблицу.',qBtn('q-import','Добавить контакты','plus'),'user');
-  return `<div class="split q-grid"><div class="q-list"><div class="between q-head"><h2>Контакты <span class="count">${contacts.length}</span></h2>
+  return `${browserPhonePanel()}<div class="split q-grid"><div class="q-list"><div class="between q-head"><h2>Контакты <span class="count">${contacts.length}</span></h2>
     <label class="search">${ic('search')}<input type="search" id="q-find" placeholder="Поиск по базе" aria-label="Поиск контактов"></label></div>
     <div id="q-list"></div></div><div id="q-summary"></div></div>`;
 }
@@ -2571,6 +2723,7 @@ function qSelectionChanged(){
   if(all){all.indeterminate=checked>0&&checked<shown.length;all.checked=shown.length>0&&shown.length===checked;}
   const summary=$('#q-summary');
   if(summary)summary.innerHTML=qSummary();
+  browserPhoneView?.selection();
 }
 function queueAfterRender(){
   if(S.page!==1||!S.c)return;
@@ -2589,6 +2742,7 @@ function queueAfterRender(){
       qSelectionChanged();
     };
     show();
+    attachBrowserPhone();
   }
   for(const row of root.querySelectorAll('tr[data-q-index]')){
     row.onclick=e=>{
@@ -2825,6 +2979,7 @@ async function queueAction(act,id,b){
       input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();return;
     }
     case 'q-import':return qImportBox();
+    case 'q-browser-call':return browserPhoneView?.confirmCall();
     case 'q-start':return qStartDialog();
     default:return false;
   }

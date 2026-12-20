@@ -22,7 +22,7 @@ def snapshot():
         raise ValueError('Invalid release revision')
     data={}
     for name,digest in manifest['files'].items():
-        if not re.fullmatch(r'(?:agrobot/(?:static/)?|cloud/studio/(?:asterisk/)?)[A-Za-z0-9_.-]+',name):
+        if not re.fullmatch(r'(?:agrobot/(?:static/)?|cloud/studio/(?:asterisk/)?|телефон-тест/)[A-Za-z0-9_.-]+',name):
             raise ValueError('Unexpected release file')
         path=root/name
         if not path.is_file() or path.resolve()!=path or path.stat().st_size>2**20:
@@ -32,7 +32,7 @@ def snapshot():
             raise ValueError('Release file changed: '+name)
         if name.startswith('agrobot/'):
             data[name[8:]]=payload
-    actual={str(f.relative_to(root)) for p in (root/'agrobot',release) for f in p.rglob('*') if f.is_file()}
+    actual={str(f.relative_to(root)) for p in (root/'agrobot',release,root/'телефон-тест') for f in p.rglob('*') if f.is_file()}
     if actual!=set(manifest['files']) or 'web.py' not in data:
         raise ValueError('Incomplete release')
     return revision,data
@@ -70,9 +70,13 @@ elif bench:
     data['card_probe.py']=(release/'card_probe.py').read_bytes()
 for name in ['phone_chat.py','phone_api.py','phone_dialogue.py','phone_stream.py','phone_pronunciation.py','phone_rephrase.py']:
     data[name]=(release/name).read_bytes()
+phone=root/'телефон-тест'
+data['handsets.py']=(phone/'app.py').read_bytes()
+for name in ('index.html','phone.css','audio.js','phone.js'):
+    data['handset/'+name]=(phone/name).read_bytes()
 web=data['web.py'].decode()
 assert web.count('    return app\n')==1
-web=web.replace('    return app\n','    from .phone_api import install\n    install(app,service,studio)\n    return app\n')
+web=web.replace('    return app\n','    from .phone_api import install\n    install(app,service,studio)\n    from .handsets import install as install_phones\n    install_phones(app,service,studio)\n    return app\n')
 if sales:
     web=web.replace('    return app\n','''    from . import sales_probe, routed_probe, character_probe, card_probe, neutral_probe
     results = []
@@ -114,7 +118,8 @@ try:
     (work/'engine.py').write_text(engine)
     args=remote['runtime'](work)
     login=secrets.token_hex(32).encode()
-    mount=['--ro-bind','/run/agrobot-call52','/phone']
+    mount=['--ro-bind','/run/agrobot-call52','/phone',
+           '--ro-bind','/run/agrobot-handsets','/handsets']
     if probe:
         mount+=['--ro-bind',release/'asterisk/probe52.conf','/phone_probe']
     else:

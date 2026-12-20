@@ -8,7 +8,7 @@ import sys
 import time
 
 import uvicorn
-from starlette.requests import Request
+from starlette.requests import Request, HTTPConnection
 from starlette.responses import HTMLResponse, Response
 
 BASE = Path('/srv/agrobot')
@@ -44,7 +44,13 @@ def restricted(app, ticket):
         nonlocal used
         if scope['type'] == 'lifespan':
             return await app(scope, receive, send)
-        if scope['type'] != 'http':
+        if scope['type'] == 'websocket':
+            ws = HTTPConnection(scope)
+            if (ws.client and ws.client.host == '127.0.0.1'
+                    and ws.url.path == '/phone-test/ws' and not ws.url.query
+                    and ws.headers.getlist('host') == [HOST]
+                    and ws.headers.getlist('origin') == [ORIGIN]):
+                return await app(scope, receive, send)
             return await send({'type': 'websocket.close', 'code': 1008})
         req = Request(scope, receive)
         headers = req.headers
@@ -53,6 +59,12 @@ def restricted(app, ticket):
                 or headers.getlist('host') != [HOST]
                 or headers.get('origin') not in (None, ORIGIN)):
             return await reject(scope, receive, send)
+        # Public receiver only. Studio, campaign API and operations still require the owner.
+        if req.method in ('GET', 'HEAD') and req.url.path in {
+                '/phone-test/', '/phone-test/phone.css', '/phone-test/phone.js', '/phone-test/audio.js',
+                '/phone-test/geist-latin-wght-normal.woff2', '/phone-test/geist-cyrillic-wght-normal.woff2',
+                '/phone-test/geist-mono-latin-wght-normal.woff2', '/phone-test/geist-mono-cyrillic-wght-normal.woff2'}:
+            return await app(scope, receive, send)
         if req.url.path == '/_enter':
             if (not used and time.monotonic() < expires and req.method == 'POST'
                     and headers.get('origin') == ORIGIN and headers.get('content-type') == 'text/plain'
@@ -112,7 +124,8 @@ async def run():
         inner.bind(('127.0.0.1', 0))
         port = inner.getsockname()[1]
         api = uvicorn.Server(uvicorn.Config(restricted(app, ticket), host='127.0.0.1', port=port,
-            proxy_headers=False, ws='none', access_log=False, log_level='error', timeout_keep_alive=15,
+            proxy_headers=False, ws='websockets-sansio', ws_max_size=2048, ws_max_queue=16,
+            ws_per_message_deflate=False, access_log=False, log_level='error', timeout_keep_alive=15,
             timeout_graceful_shutdown=4, limit_concurrency=128))
         serving = asyncio.create_task(api.serve(sockets=[inner]))
         while not api.started:

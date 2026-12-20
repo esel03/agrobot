@@ -191,7 +191,11 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
 
     @app.get('/api/tree')
     def tree():
-        return dict(service.tree(), csrf=csrf, started_at=started_at, studio=dict(studio.capabilities(), iphone=any(getattr(route, 'path', None) == _C + '/iphone' for route in app.routes), training=training is not None, stock=stock is not None))
+        paths = {getattr(route, 'path', None) for route in app.routes}
+        capabilities = dict(studio.capabilities(), iphone=_C + '/iphone' in paths,
+                            browser_phone=_C + '/browser-phone' in paths,
+                            training=training is not None, stock=stock is not None)
+        return dict(service.tree(), csrf=csrf, started_at=started_at, studio=capabilities)
 
     @app.post('/api/managers')
     def create_manager(body: dict):

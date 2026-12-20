@@ -245,3 +245,24 @@ main{padding-top:28px}.pagehead{margin-bottom:20px}
 .board-switch .control,.legacy .control,.body .control,.panel .control{display:grid;min-width:0;gap:6px;color:var(--muted);font-size:13px;font-weight:450}.control :is(input,textarea,select):not([type=checkbox],[type=radio]),.legacy :is(input,select,textarea):not([type=checkbox],[type=radio],.search input){border:1px solid var(--stroke);border-radius:7px;min-height:37px;width:100%;min-width:0;padding:8px 11px;background:var(--paper);font-size:14px;color:var(--txt)}.control :is(input,textarea,select):focus{outline:2px solid var(--blue);outline-offset:1px}.legacy .control textarea{min-height:100px}#ux-track{max-width:56%;background:var(--float);border:none;cursor:pointer}.offer .offerval{flex-wrap:wrap}.offer .txtbtn{margin-top:5px}.offer summary{width:fit-content}.offer h3{min-width:0;overflow-wrap:anywhere}.ux-biz .metricval{flex-wrap:wrap}.ux-source[open]{margin-bottom:10px}
 @media(max-width:720px){.control :is(input,textarea,select):not([type=checkbox],[type=radio]){font-size:16px}.ux-inline .pricebtn{min-height:26px}.logtools .actions>.search{min-width:0}.ux-board .lanehead{align-items:center}}
 .template-options,.template-options article{display:grid;gap:12px;min-width:0}.template-options{margin:16px 0}.template-options article,#template-preview{padding:14px;background:var(--soft);border:1px solid var(--edge);border-radius:8px}.template-options article button,.welcome button,.body .row .btn,.legacy .btn{white-space:normal;height:auto;min-height:36px;max-width:100%}#template-preview{margin:14px 0}.body>.control+.control{margin-top:12px}.welcome .kicker{color:var(--blue);margin-bottom:10px}.ux-voice{overflow:hidden}.body .template-options .btn,.legacy .btn{padding-block:7px}.roster,.children,.usage,.pagehead>div{overflow-wrap:anywhere;min-width:0;max-width:100%}.legacy .entry,.panel form{max-width:100%;min-width:0}.empty{display:grid;justify-items:center;gap:10px}.empty .ico{margin:auto}.empty .btn .ico{margin:0}.ux-help .muted{white-space:normal}.legacy .check,.panel .check{display:flex;align-items:center;gap:7px}.checks{display:flex;flex-wrap:wrap;gap:12px}
+
+/* Manual browser calls are scoped to the Contacts pane. */
+.bp-link{display:inline-flex;align-items:center;justify-content:center;gap:7px;color:var(--txt);text-decoration:none;white-space:nowrap}
+.bp-links{margin-bottom:16px}
+.bp-panel{padding:16px;margin-bottom:20px;overflow-wrap:anywhere}
+.bp-panel .actions,.bp-panel .row>*,.bp-confirm .row>*,.bp-confirm>*{min-width:0;max-width:100%}
+.bp-call{padding:10px 0;border-top:1px solid var(--edge)}
+#bp-calls:not(:empty){margin-top:12px}
+#bp-calls .bp-call:last-child{padding-bottom:0}
+#bp-calls .bp-call .sm{margin-right:auto}
+.bp-live{color:var(--blue)}
+.bp-confirm{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;overflow-wrap:anywhere}
+.bp-targets{max-height:min(30vh,230px);overflow:auto;border-bottom:1px solid var(--edge)}
+.bp-confirm .check{display:flex;align-items:flex-start;gap:8px;cursor:pointer}
+.bp-confirm .check input{margin-top:2px}
+@media(max-width:600px){
+  .bp-panel{padding:12px}
+  .bp-panel .actions{width:100%;justify-content:space-between}
+  .bp-panel .btn,.iphone .bp-link{white-space:normal;height:auto;min-height:38px;max-width:100%}
+  .bp-panel .bp-call,.bp-confirm .bp-call{gap:7px}
+}
