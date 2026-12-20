@@ -551,6 +551,8 @@ class SpeechSession:
         elif t.speech:
             t.quiet_ms += frame.duration_ms
         if not t.speech or t.failed:
+            if self.live_prefix is not None and not t.failed:
+                self.live_prefix.preroll.append(frame.pcm)
             return
         if self.live_prefix is not None:
             try:

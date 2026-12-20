@@ -29,7 +29,9 @@ def bind_speed(flow, who, speech, dialogue, dual, *, mark=None, limits=None):
         raise ValueError('incompatible live line')
     caps = capabilities(speech._stt, dialogue._llm, dialogue._tts)
     if caps['partial']:
-        speech.live_prefix = LivePrefix(speech._stt._backend, mark=mark,
+        state = flow.view(who, stopped=False)
+        schema = flow.individual.dialogue.schema if flow.individual else state.get('schema')
+        speech.live_prefix = LivePrefix(speech._stt._backend, mark=mark, schema=schema,
                                         timeout_ms=round(dialogue._timeout * 1000))
     line = Engine(flow, who, speech, dialogue, dual, caps, mark, limits)
     dialogue._line_speed = speech.speed = line

@@ -43,7 +43,7 @@ async function openAudio(){
   ws.binaryType='arraybuffer';
   const send=(info)=>{if(ws.readyState===1) ws.send(JSON.stringify(info))};
   monitor.port.onmessage=({data})=>send(data);
-  player.port.onmessage=({data})=>{if(data.marker) send(data)};
+  player.port.onmessage=({data})=>{if(data.marker || data.empty) send(data)};
   let epoch=0;
   ws.onmessage=({data})=>{
     if(typeof data==='string'){
@@ -79,6 +79,15 @@ class Receiver:
     def reset(self):
         self.epoch += 1
         self.queue.put_nowait(dict(reset=True,epoch=self.epoch))
+
+    def empty_receipt(self, epoch):
+        return next((stamp for stamp,item in reversed(self.events)
+                     if item.get('empty') and item.get('epoch')==epoch), None)
+
+    def marker(self, target, kind, generation=None):
+        if kind not in ('start','end'):
+            raise ValueError('Ожидается граница воспроизведения')
+        self.queue.put_nowait(dict(marker=dict(id=target, kind=kind, generation=generation)))
 
     def audible(self, after=0):
         return [stamp for stamp,data in self.events if data.get('audible') and stamp>=after]
@@ -163,6 +172,7 @@ def baseline():
         for period in ('normal','interrupted','before'):
             r.reset()
             sleep(.12)
+            assert r.empty_receipt(r.epoch), 'нет подтверждения сброса'
             start = monotonic_ns()
             if period != 'before':
                 for i, block in enumerate(frames):

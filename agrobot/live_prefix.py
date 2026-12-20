@@ -5,14 +5,40 @@ an immutable prefix and the local recognizer. An endpoint is provisional while
 a decode is running: voiced RX invalidates that decode's finality.
 """
 import asyncio
+from collections import deque
+import re
 from datetime import datetime, UTC
 
 from .audio_frames import FRAME_BYTES, SLIN16, decode_frame
 
 
+def recognition_terms(schema):
+    """Only field labels, never options, prompts, prior facts or sample answers."""
+    labels = []
+    def visit(fields):
+        if not isinstance(fields, list):
+            return
+        for item in fields:
+            if not isinstance(item, dict):
+                continue
+            label = item.get('label')
+            if type(label) is str and len(label) <= 120:
+                labels.extend(re.findall(r'(?<![\w-])[А-ЯЁа-яё]{3,24}(?![\w-])',label))
+            visit(item.get('fields'))
+    visit(schema.get('fields') if type(schema) is dict else None)
+    # A list of isolated terms deliberately carries no polarity or amounts.
+    terms = [v if v.isupper() else v.lower() for v in labels]
+    words = sorted(dict.fromkeys(terms), key=lambda word: not word.isupper())
+    while words and len(', '.join(words)) > 300:
+        words.pop()
+    return ', '.join(words) or None
+
+
 class LivePrefix:
-    def __init__(self, recognizer, *, mark=None, timeout_ms=10000):
+    def __init__(self, recognizer, *, mark=None, timeout_ms=10000, schema=None):
         self.backend = recognizer
+        self.vocabulary = recognition_terms(schema)
+        self.preroll = deque(maxlen=8)
         self.mark = mark
         self.timeout = timeout_ms / 1000
         self.job = self.enabled = None
@@ -20,6 +46,7 @@ class LivePrefix:
 
     def reset(self):
         self.pcm = bytearray()
+        self.preroll.clear()
         self.latest = self.voiced = self.decoded = 0
         self.revision = 0
         self.boundary = None
@@ -27,10 +54,20 @@ class LivePrefix:
 
     def trace(self, event, **info):
         if self.mark is not None:
-            self.mark(event, **info)
+            try:
+                self.mark(event, **info)
+            except Exception:
+                pass  # Telemetry is never evidence or a condition of safe RX.
 
     def push(self, frame, voiced, turn):
         decode_frame(frame.pcm, SLIN16)
+        if not self.pcm and self.preroll:
+            # 160 ms of immediately preceding quiet audio protects weak initial
+            # consonants. It changes neither VAD nor the endpoint calculation.
+            preceding = list(self.preroll)[-max(0,self.backend._limit - 1):] if self.backend._limit>1 else []
+            self.pcm.extend(b''.join(preceding))
+            self.decoded = len(preceding)
+            self.preroll.clear()
         if len(self.pcm) >= self.backend._limit * FRAME_BYTES:
             raise ValueError('utterance too long')
         self.pcm.extend(frame.pcm)
@@ -51,7 +88,7 @@ class LivePrefix:
                 def decode():
                     if final:
                         self.trace('asr_start', turn=turn)
-                    return self.backend.decode_pcm(pcm)
+                    return self.backend.decode_pcm(pcm, vocabulary=self.vocabulary)
                 value = await speech._pool.run_stt(decode, workers=speech._pipe.workers)
                 return value, None
             except Exception as error:

@@ -20,11 +20,11 @@ LOADS = (1, 3)
 SOURCES = ('regular', 'map', 'early_text', 'semantic_audio')
 PAIRS = ('БА', 'ДБ', 'ДЕ', 'ГБ', 'ЕБ', 'ДГ')
 ID = re.compile(r'[a-zA-Z0-9._/-]{1,128}')
-TIMES = ('physical_end', 'detector', 'asr_start', 'final', 'qwen_start', 'qwen_end',
+TIMES = ('rx_start', 'rx_last_voice', 'physical_end', 'detector', 'asr_start', 'final', 'qwen_start', 'qwen_end',
          'piper_start', 'piper_end', 'authorized', 'first_sent', 'heard', 'last_heard',
-         'playback_done', 'playback_aborted', 'cancel', 'resumed', 'stable', 'miss',
+         'playback_started', 'playback_done', 'playback_aborted', 'cancel', 'resumed', 'stable', 'miss',
          'queue_start', 'queue_end', 'partial', 'flush', 'false_end', 'word_loss',
-         'unserved', 'barge_in', 'revoke', 'fallback', 'candidate_discarded')
+         'unserved', 'barge_in', 'revoke', 'unpaired_review', 'review_recorded', 'review_replayed', 'fallback', 'candidate_discarded')
 COSTS = ('cpu_ms', 'gpu_peak_mib', 'rss_peak_mib', 'provider_usd', 'unconfirmed',
          'wrong_fields', 'correct_fields', 'expected_fields', 'extra_questions',
          'late_reviews', 'requested_reviews', 'false_ends', 'lost_words')
@@ -67,17 +67,21 @@ def corpus(path):
 
 
 class Trace:
-    def __init__(self, row, *, channel, load, variant, session, attempt, profile, cold=False):
+    def __init__(self, row, *, channel, load, variant, session, attempt, profile, cold=False, series='local_only', setup=None):
         if channel not in CHANNELS or type(load) is not int or load not in LOADS or variant not in tuple(MODES):
             raise ValueError('Нет такой группы')
         self.series = dict(id=row['id'], sha256=row['sha256'], channel=channel, load=load,
                            variant=variant, session=_tag(session), attempt=_tag(attempt),
                            profile=_tag(profile), cold=bool(cold))
+        if series not in ('local_only', 'recorded', 'live'):
+            raise ValueError('Неизвестный тип проверки')
+        self.series['series'] = series
+        self.series['setup'] = _tag(setup) if setup else None
         self.events = []
         self._lock = RLock()
 
     def mark(self, event, t_ns=None, candidate=None, generation=None, source=None,
-             turn=None, reason=None, **extra):
+             turn=None, reason=None, response_id=None, revision=None, chunk=None, **extra):
         # Пропускаем только выбранные технические поля. Не копируем произвольный контекст.
         if event not in TIMES:
             return False
@@ -86,12 +90,21 @@ class Trace:
             raise ValueError('Нужны целые наносекунды monotonic_ns')
         row = dict(event=event, t_ns=t_ns)
         for k, v in dict(candidate=candidate, generation=generation, source=source,
-                         turn=turn, reason=reason).items():
+                         turn=turn, reason=reason, response_id=response_id, revision=revision, chunk=chunk).items():
             if v is not None and v != '':
                 row[k] = _tag(v)
         with self._lock:
             self.events.append(row)
         return True
+
+    def delivery(self, response_id, generation):
+        """Отследить фактический ответ проигрывателя до единственного допуска движка."""
+        with self._lock:
+            rows = [r for r in self.events if r['event']=='authorized'
+                    and r.get('response_id')==response_id and r.get('generation')==generation]
+            if len(rows)!=1:
+                return None
+            return {k:v for k,v in rows[0].items() if k in ('candidate','turn','generation','response_id','source')}
 
     def snapshot(self, *, quality_ok=None, receiver=False, costs=None):
         if quality_ok is not None and type(quality_ok) is not bool:
@@ -150,11 +163,19 @@ def measure(trace, ref):
               == len(events['authorized']) == len(events['final']) == 1
               and first('final').get('turn') == turn and matched('stable') is not None
               and None not in (q0,q1,p0,p1,end,final,allowed,sent,heard,done)
+              and len({r.get('revision') for r in events['partial'] if r.get('turn') == turn
+                       and r.get('revision') is not None and r['t_ns'] <= matched('stable')}) >= 2
               and matched('stable') <= q0 < end <= final <= allowed < sent <= heard <= done
               and q0 <= q1 <= p0 <= p1 < final)
     reasons = Counter(r.get('reason','unknown') for k in ('miss','cancel','revoke','candidate_discarded')
                       for r in events[k])
-    return dict(id=trace['id'], attempt=trace['attempt'], session=trace['session'], profile=trace['profile'],
+    zero = ts('rx_start') or ts('partial') or end
+    # Журнал без текста и PCM. Сохраняет и параллельные расчёты отозванного кандидата.
+    timeline = [dict(event=r['event'], ms=_delay(r['t_ns'], zero),
+                     **{k:r[k] for k in ('candidate','turn','generation','reason','source','response_id','revision','chunk') if k in r})
+                for r in sorted(trace['events'], key=lambda v:v['t_ns'])]
+    return dict(id=trace['id'], series=trace.get('series','local_only'), setup=trace.get('setup'),
+                timeline=timeline, unpaired_review=bool(events['unpaired_review']), attempt=trace['attempt'], session=trace['session'], profile=trace['profile'],
                 source=source, expected=ref['response'], quality=trace['quality_ok'],
                 g2=bool(strict), audible_ms=audible, internal_ms=internal,
                 qwen_ms=_delay(ts('qwen_end'),ts('qwen_start')), piper_ms=_delay(ts('piper_end'),ts('piper_start')),
@@ -177,10 +198,16 @@ def group(rows, meta):
     times = _stats(r['audible_ms'] for r in strict)
     n = meta['accepted_answers']
     faults = {k:sum(bool(r[k]) for r in rows) for k in ('cancelled','preempted','unserved',
-              'missing_receiver','false_end','word_loss','barge_in','duplicate')}
+              'missing_receiver','false_end','word_loss','barge_in','duplicate','unpaired_review')}
     confidence = times['n'] >= meta['min_g2'] and len(rows) == len(meta['records'])
     costs = {k:[r['costs'][k] for r in rows if k in r['costs']] for k in COSTS}
-    return dict(rows=len(rows), expected=n, available=sum(r['audible_ms'] is not None for r in valid),
+    by_source = {}
+    for kind in (*SOURCES, 'unknown'):
+        subset = [r for r in valid if r['source']==kind]
+        by_source[kind] = dict(rows=len(subset), audible=_stats(r['audible_ms'] for r in subset),
+                               internal=_stats(r['internal_ms'] for r in subset))
+    return dict(rows=len(rows), expected=n, by_source=by_source,
+                absent=sorted(set(r['id'] for r in meta['records'])-set(r['id'] for r in rows)), available=sum(r['audible_ms'] is not None for r in valid),
                 missing=len(meta['records'])-len(rows), quality_verified=sum(r['quality'] is True for r in rows),
                 quality_failed=sum(r['quality'] is False for r in rows), faults=faults,
                 cancelled=sum(r['cancelled'] for r in rows),
@@ -201,12 +228,15 @@ def group(rows, meta):
 
 def compare(left,right,metric):
     def usable(rows):
-        return {r['id']:r[metric] for r in rows if r['expected'] and r[metric] is not None and r[metric]>=0
+        return {r['id']:r[metric] for r in rows if r['expected'] and not r['unpaired_review'] and r[metric] is not None and r[metric]>=0
                 and (metric=='internal_ms' or not r['unserved'])}
     a,b = usable(left),usable(right)
-    paired = sorted(set(a) & set(b))
+    settings = [{r['id']:(r['series'],r['profile'],r['setup']) for r in side} for side in (left,right)]
+    mismatch = {k for k in set(a)&set(b) if settings[0][k]!=settings[1][k]}
+    paired = sorted((set(a) & set(b))-mismatch)
     left_ms,right_ms = (_stats(sample[k] for k in paired) for sample in (a,b))
-    return dict(n=len(paired),unpaired=sorted(set(a)^set(b)),a=left_ms,b=right_ms,
+    return dict(n=len(paired),unpaired=sorted((set(a)^set(b))|mismatch),
+                mismatched_settings=sorted(mismatch),a=left_ms,b=right_ms,
                 median_delta=round(left_ms['median_ms']-right_ms['median_ms'],3) if paired else None,
                 p95_delta=round(left_ms['p95_ms']-right_ms['p95_ms'],3) if paired else None)
 
@@ -216,7 +246,11 @@ def assemble(meta, records):
     rows=defaultdict(list)
     seen=set()
     cold=[]
+    series=set()
     for trace in records:
+        series.add(trace.get('series','local_only'))
+        if len(series)>1:
+            raise ValueError('Нельзя смешивать локальную, записанную и живую серии')
         key=trace['channel'],trace['load'],trace['variant']
         if key[0] not in CHANNELS or key[1] not in LOADS or key[2] not in tuple(MODES):
             raise ValueError('Неизвестный режим замера')
@@ -237,18 +271,20 @@ def assemble(meta, records):
                          in [('internal','internal_ms'),('audible','audible_ms')]} for pair in PAIRS}
             ready=all(not g['missing'] and g['quality_verified']==g['rows'] and not g['quality_failed']
                       and g['available']==g['expected'] and not any(g['faults'][k] for k in
-                          ('missing_receiver','preempted','word_loss','duplicate')) for g in groups.values())
-            throughput=all(pairs[k]['audible']['n'] and pairs[k]['audible']['median_delta']<0
+                          ('missing_receiver','preempted','word_loss','duplicate','unpaired_review')) for g in groups.values())
+            throughput=all(pairs[k]['audible']['n']==meta['accepted_answers'] and pairs[k]['audible']['median_delta']<0
                            and pairs[k]['audible']['p95_delta']<=0 for k in ('ДБ','ДЕ'))
             original={r['id'] for r in modes['Б'] if r['false_end']}
             no_new=all(r['id'] in original for v in ('Г','Д','Е') for r in modes[v] if r['false_end'])
             bb=pairs['БА']['internal']
-            base=bb['n']==meta['accepted_answers'] and bb['p95_delta']<=200
+            complete=series=={'recorded'} and all(
+                r['setup'] for rows in modes.values() for r in rows)
+            base=complete and bb['n']==meta['accepted_answers'] and bb['p95_delta']<=200
             result.append(dict(channel=channel,load=load,groups=groups,comparison=pairs,
                                internal_goal=base,assessed_observations=ready,full_effect=bool(
                                 ready and throughput and no_new and base and groups['Д']['g2_target']=='выполнена'),
                                measurements=modes))
-    return dict(groups=result,cold=cold)
+    return dict(series=next(iter(series),None),groups=result,cold=cold)
 
 
 def main():
