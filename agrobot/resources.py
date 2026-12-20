@@ -10,6 +10,38 @@ from .funnel import _CALLBACKS
 from .promises import prioritize
 
 
+def _assignment(db, owner, campaign):
+    # Неперенесённые реестры сохраняют прежнюю защиту первого назначения.
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='web_assignments'").fetchone():
+        return None
+    return db.execute("""SELECT new_manager,config_version FROM web_assignments
+                         WHERE owner_id=? AND campaign_id=? ORDER BY config_version DESC LIMIT 1""",
+                      (owner, campaign)).fetchone()
+
+
+def _pinned_assignment(db, owner, campaign, params, move):
+    from .publication import current_view, kb_pair
+
+    manager, minimum = move
+    if params.get('manager_id') != manager or not _id(params.get('snapshot_id')):
+        return False
+    saved = db.execute("""SELECT body FROM config_snapshots WHERE owner_id=? AND snapshot_id=?""",
+                       (owner, params['snapshot_id'])).fetchone()
+    if not saved:
+        return False
+    current = current_view(db, owner, campaign)
+    view = json.loads(saved[0])
+    if view.pop('snapshot_id', None) != params['snapshot_id']:
+        return False
+    reserved = view.pop('kb_versions', None)
+    return (view == current and current['config_version'] >= minimum and current['manager_id'] == manager
+            and reserved == kb_pair(db, owner, manager, campaign)
+            and params.get('config_version') == current['config_version']
+            and params.get('manager_version') == current['manager_version']
+            and params.get('did') == current['did'] and params.get('delivery') == current['delivery']
+            and params.get('profile_id') == current['delivery'].get('line_id'))
+
+
 def bind(db, run):
     params = json.loads(run['settings'])
     owner, campaign = run['owner_id'], run['campaign_id']
@@ -17,12 +49,14 @@ def bind(db, run):
     limits = params.get('resource_limits', {})
     assigned = db.execute('''SELECT json_extract(settings,'$.manager_id'),settings FROM attempt_runs
                              WHERE owner_id=? AND campaign_id=? AND id<>?
-                               AND json_extract(settings,'$.manager_id') IS NOT NULL LIMIT 1''',
+                               AND json_extract(settings,'$.manager_id') IS NOT NULL ORDER BY id DESC LIMIT 1''',
                           (owner, campaign, run['id'])).fetchone()
-    if assigned and assigned[0] != params.get('manager_id'):
+    move = _assignment(db, owner, campaign)
+    changed = assigned and assigned[0] != params.get('manager_id')
+    if (move and not _pinned_assignment(db, owner, campaign, params, move)) or (changed and not move):
         raise ValueError('manager_id')
     weight = params['delivery'].get('weight', 1)
-    if weight >= 2**63 or (assigned and json.loads(assigned[1])['delivery'].get('weight', 1) != weight):
+    if weight >= 2**63 or (assigned and not changed and json.loads(assigned[1])['delivery'].get('weight', 1) != weight):
         raise ValueError('delivery.weight')
     if {'manager_id', 'did', 'resource_limits'} & params.keys():
         if not isinstance(limits, dict) or not all(_id(params.get(k)) for k in ('manager_id', 'did')):
@@ -206,6 +240,10 @@ def reserve(db, run, job, reservation_id, now, updates=None):
     if not run:
         return 'stale'
     params = json.loads(run['settings'])
+    move = _assignment(db, run['owner_id'], run['campaign_id'])
+    if move and (move[0] != params.get('manager_id') or type(params.get('config_version')) is not int
+                 or params['config_version'] < move[1]):
+        return 'blocked'
     snapshot_id = params.get('snapshot_id')
     if updates and 'snapshot_id' in updates:
         snapshot_id = updates['snapshot_id']
