@@ -126,8 +126,10 @@ async def _receipts(flow, who, pipe, speech, dialogue, permit, clock):
                                  Context(False, False, False, set(), (), False), **_address(who))
             wanted = 'playing' if kind == 'playback_started' else 'waiting'
             _need(flow.questions.playback_status(question, pair) == wanted)
-            if flow.individual is not None:
-                _need(flow.individual.dialogue.playback(kind, question, key['response_id']))
+            if flow.individual is not None and not flow.individual.dialogue.free:
+                _need(flow.individual.dialogue.playback(kind, question, key['response_id'], generation=pair[1]))
+        elif flow.individual is not None and permit['kind']=='free':
+            _need(flow.individual.dialogue.playback(kind, pair[0], pair[0], generation=pair[1]))
         dialogue.trace.append(dict(key, kind=kind, event_id=proof['event_id'], at_ms=start))
         if kind == 'playback_started':
             await speech.event('own_speech', clock(), **_address(who))
@@ -148,7 +150,10 @@ async def _respond(access, pipe, speech, dialogue, flow, final, clock):
     if retry and flow.individual is not None and speech.published(final) and not pipe.revoked.is_set():
         flow.individual.reselect()
         if flow.individual.row is not None:
-            _need(not await _render(access, pipe, speech, dialogue, flow, final, clock))
+            if await _render(access, pipe, speech, dialogue, flow, final, clock):
+                # Second invalidation drops the draft. The normal silence timer
+                # stays armed while the receiver waits for a new spoken turn.
+                flow.individual.reselect()
 
 
 async def _render(access, pipe, speech, dialogue, flow, final, clock):

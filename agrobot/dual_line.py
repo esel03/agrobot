@@ -24,7 +24,7 @@ class LineQuestions:
         self.address = dict(attempt_id=who.attempt_id, line_id=who.line_id, session_id=who.session_id)
         scope = dict(campaign=who.campaign_id, contact=who.contact_id, attempt=who.attempt_id,
                      card=plan['card_version'], plan=plan['revision'], profile=who.manager_version)
-        self.dialogue = DualDialogue(plan, scope=scope, dual=dual, session_id=who.session_id)
+        self.dialogue = DualDialogue(plan, scope=scope, dual=dual, session_id=who.session_id, channel='engine')
         self.questions = QuestionSession(owner_id=who.owner_id, campaign_id=who.campaign_id,
                                          contact_id=who.contact_id, **self.address)
         self._closed = False
@@ -69,20 +69,26 @@ class LineQuestions:
         self.dialogue.final(event['text'], turn_id=event['turn_id'], revision=event['revision'])
         self.event = deepcopy(event)
         self._epochs.append(event.get('playback_epoch'))
-        self._project()
+        if not self.dialogue.free:
+            self._project()
         if self.dialogue.stopped == 'do_not_call' and self.db is not None:
             from .refusals import RefusalStore
             who = self.who
             receipt = RefusalStore(self.db, _now).apply_refusal(self.actor, dict(
                 scope=dict(owner_id=who.owner_id, campaign_id=who.campaign_id, run_id=who.run_id),
-                contact_id=int(who.contact_id), attempt_id=who.attempt_id, reason='do_not_call',
+                contact_id=int(who.contact_id), attempt_id=who.attempt_id, line_id=who.line_id,
+                reason='do_not_call',
                 quote=event['text'], occurred_at=_now().isoformat(),
-                event_id=f'dual-refusal-{who.attempt_id}-{event["turn_id"]}'))
+                event_id=f'asr:dual-refusal-{who.attempt_id}-{event["turn_id"]}'))
             if receipt.get('outcome') != 'applied':
                 raise ValueError('refusal requires reconciliation')
         return True
 
     def generate(self, backend, request, stop):
+        if self.dialogue.free:
+            from .dual_free import prepare, generate
+            prompt = prepare(self.dialogue, request['final']['text'], self.script)
+            return dict(text=generate(backend, prompt, stop), kind='free', question_id=None, references=[])
         # The LLM only sees the approved current question, never evidence IDs.
         selected = self.dialogue.selected
         if not selected or not request['clarifications']:
@@ -95,11 +101,17 @@ class LineQuestions:
         return dict(reply, kind='question', references=[])
 
     def frame(self, permit):
+        if self.dialogue.free:
+            if permit['kind'] != 'free':
+                return True  # Original question or independently authorized reference.
+            identity = self.dialogue.stage_free(permit['text'], identity=permit['response_id'])
+            return self.dialogue.sent(identity,permit['response_id'],generation=permit['playback_epoch'])
         if self.dialogue.before_audio():
             return False
         if not self.row or self.row['text'] != permit['text']:
             raise ValueError('unapproved question')
-        if not self.dialogue.sent(permit['question_id'], permit['response_id']):
+        if not self.dialogue.sent(permit['question_id'], permit['response_id'],
+                                  generation=permit.get('playback_epoch')):
             raise ValueError('wrong response')
         return True
 
@@ -107,7 +119,7 @@ class LineQuestions:
         self._project()
 
     def update(self, view):
-        if self.event is None:
+        if self.event is None or self.dialogue.free:
             return view
         from .dual_profile import manager_context
         voice = manager_context(self.dialogue.plan['profile'])
@@ -150,14 +162,23 @@ class LineQuestions:
 def attach(flow, who, plan, dual, db, actor, script):
     from .dual_plan import session_map
     checked = session_map(plan, who=who)
-    if checked is None or (not checked['questions'] and checked.get('purpose_kind') in ('free', 'agreed')):
+    if checked is None:
         return flow
     mapped = LineQuestions(who, checked, dual, db=db, actor=actor, script=script)
 
+    return bind_questions(flow, mapped)
+
+
+def bind_questions(flow, mapped):
+    """Keep the host's transcript and live authorization; bind one checked queue."""
     def turn(event):
         if mapped.final(event):
             # Existing callers keep their scoped transcript and authorizations.
             flow.on_final(event)
 
+    if mapped.dialogue.free:
+        # Keep the application-owned queue, transcript and tool checks.
+        mapped.questions = flow.questions
+        return replace(flow, on_final=turn, individual=mapped)
     return replace(flow, questions=mapped.questions, current=lambda: mapped.update(flow.current()),
                    on_final=turn, check_session=None, individual=mapped)

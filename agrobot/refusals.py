@@ -83,6 +83,43 @@ class RefusalStore(LocalStore):
         return [dict(row, complete=all(_id(row[k]) for k in ('enterprise','audio_ref','transcript_ref')))
                 for row in rows]
 
+    def _live_fallback(self, actor, event, request, occurred):
+        """A failure of the first hold must not erase a verified live refusal.
+
+        Accept only an already answered person, never a generic ban, a late
+        packet of another attempt or a replacement for an existing hold.
+        Re-read identity and authorization after the original transaction failed.
+        """
+        if (event['reason'] != 'do_not_call' or not _id(event.get('line_id'))
+                or not _authorized(actor, event['scope'])):
+            return dict(outcome='reconcile', reconciliation_required=True)
+        with self._db as db:
+            begin_write(db)
+            source = db.execute("""SELECT a.run,a.contact_id,c.recipient_id,r.owner_id,a.line_id
+                FROM attempts a JOIN attempt_runs r ON r.id=a.run
+                JOIN campaign_contacts c USING(contact_id) JOIN recipients p USING(recipient_id)
+                JOIN attempt_calls t ON t.attempt_id=a.attempt_id AND t.run=a.run AND t.contact_id=a.contact_id
+                WHERE r.owner_id=:owner_id AND r.campaign_id=:campaign_id AND r.run_id=:run_id
+                  AND c.campaign_id=r.campaign_id AND p.owner_id=r.owner_id
+                  AND a.attempt_id=:attempt_id AND a.contact_id=:contact_id
+                  AND a.line_id=:line_id AND a.status='answered' AND a.ended_at IS NULL
+                  AND a.started_at IS NOT NULL AND a.dispatched_at IS NOT NULL""",
+                dict(event['scope'], attempt_id=event['attempt_id'], contact_id=event['contact_id'],
+                     line_id=event['line_id'])).fetchone()
+            if not source or 'line_id' in event and source['line_id'] != event['line_id']:
+                return forbidden()
+            key = source['run'], event['event_id']
+            prior = db.execute('SELECT request,receipt FROM refusal_events WHERE run=? AND event_id=?', key).fetchone()
+            if prior:
+                return json.loads(prior['receipt']) if prior['request'] == request else dict(outcome='conflict')
+            if db.execute('SELECT 1 FROM refusal_holds WHERE run=? AND event_id=?', key).fetchone():
+                return dict(outcome='reconcile', reconciliation_required=True)
+            receipt = _record(db, source, event, request, utc(self._clock()), occurred)
+        if receipt['stop_required']:
+            from .dispatch import service_ban
+            service_ban(db, event['contact_id'])
+        return receipt
+
     def apply_refusal(self, actor, event):
         try:
             request = json.dumps(event, sort_keys=True, allow_nan=False)
@@ -110,14 +147,14 @@ class RefusalStore(LocalStore):
             return dict(outcome='invalid')
         with self._db as db:
             begin_write(db)
-            source = db.execute('''SELECT a.run,a.contact_id,c.recipient_id,r.owner_id
+            source = db.execute('''SELECT a.run,a.contact_id,c.recipient_id,r.owner_id,a.line_id
                 FROM attempts a JOIN attempt_runs r ON r.id=a.run
                 JOIN campaign_contacts c USING(contact_id) JOIN recipients p USING(recipient_id)
                 WHERE r.owner_id=:owner_id AND r.campaign_id=:campaign_id AND r.run_id=:run_id
                 AND c.campaign_id=r.campaign_id AND p.owner_id=r.owner_id
                 AND a.attempt_id=:attempt_id AND a.contact_id=:contact_id''',
                 dict(event['scope'], attempt_id=event['attempt_id'], contact_id=cid)).fetchone()
-            if not source:
+            if not source or 'line_id' in event and source['line_id'] != event['line_id']:
                 return forbidden()
             key = source['run'], event['event_id']
             prior = db.execute('SELECT request,receipt FROM refusal_events WHERE run=? AND event_id=?', key).fetchone()
@@ -129,8 +166,14 @@ class RefusalStore(LocalStore):
             # Удержание должно пережить даже полный ROLLBACK журнала.
             if not hold:
                 local = cid if event['reason'] == 'non_target' else None
-                db.execute('INSERT INTO refusal_holds VALUES (?,?,?,?,?)',
-                           (source['recipient_id'], local, *key, request))
+                try:
+                    db.execute('INSERT INTO refusal_holds VALUES (?,?,?,?,?)',
+                               (source['recipient_id'], local, *key, request))
+                except sqlite3.Error:
+                    if event['reason'] != 'do_not_call' or not _id(event.get('line_id')):
+                        raise
+                    db.rollback()
+                    return self._live_fallback(actor, event, request, occurred)
         try:
             with self._db as db:
                 begin_write(db)

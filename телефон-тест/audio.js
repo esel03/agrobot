@@ -14,9 +14,9 @@ class HandsetAudio extends AudioWorkletProcessor {
         this.epoch = data.epoch;
         this.reset(data.keepPlayback);
       } else if (data.epoch === this.epoch && data.marker) {
-        const { id, kind } = data.marker;
-        if (kind === 'start') this.proof = { id, count: this.size, started: false };
-        if (kind === 'end' && this.proof?.id === id) this.proof.end = this.size;
+        const { id, kind, generation } = data.marker;
+        if (kind === 'start') this.proof = { id, generation, count: this.size, started: false };
+        if (kind === 'end' && this.proof?.id === id && this.proof.generation === generation) this.proof.end = this.size;
       } else if (data.epoch === this.epoch && data.pcm?.byteLength === 320) {
         this.enqueue(new DataView(data.pcm));
       }
@@ -63,10 +63,10 @@ class HandsetAudio extends AudioWorkletProcessor {
             const p = this.proof;
             if (--p.count <= 0 && !p.started) {
               p.started = true;
-              this.port.postMessage({ epoch: this.epoch, marker: { id: p.id, kind: 'start' } });
+              this.port.postMessage({ epoch: this.epoch, marker: { id: p.id, generation: p.generation, kind: 'start' } });
             }
             if (p.end !== undefined && --p.end <= 0) {
-              this.port.postMessage({ epoch: this.epoch, marker: { id: p.id, kind: 'end' } });
+              this.port.postMessage({ epoch: this.epoch, marker: { id: p.id, generation: p.generation, kind: 'end' } });
               this.proof = null;
             }
           }

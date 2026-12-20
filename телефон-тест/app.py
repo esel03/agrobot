@@ -340,7 +340,7 @@ def install(app, service, studio):
                 dialogue = PhoneDialogue(studio, service, cid, body['config_version'],
                                          source_id=body.get('source_id'), check_stock=body.get('check_stock', False),
                                          manager_version=body['manager_version'],
-                                         dual_example=body.get('dual_example'))
+                                         dual_example=body.get('dual_example'), channel='browser')
                 voices.append(BrowserVoice(cid, dialogue))
             return voices
         except Exception:

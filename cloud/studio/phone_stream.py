@@ -139,7 +139,7 @@ class Duplex:
             result = self.session.goodbye() if last else self.session._speak('Я на связи. Вы меня слышите?')
         else:
             result,last = self.session.respond(audio)
-        return samples(self.convert(result)),last
+        return (samples(self.convert(result)) if result else b''),last
 
     def interrupt(self):
         self.epoch+=1
@@ -224,7 +224,7 @@ class Duplex:
                         if self.sent_epoch==self.epoch:
                             response,self.ending=job.result()
                             if self.was_speech and self.session.individual is not None:
-                                self.session.bind_audio(response)
+                                self.session.bind_audio(response,generation=self.sent_epoch)
                             self.output=memoryview(response)
                             self.call.status='speaking'
                             if self.was_speech:

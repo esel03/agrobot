@@ -34,6 +34,9 @@ class LineFlowTests(unittest.TestCase):
         # The registered source is the current clock. Give the isolated campaign
         # a valid window at any hour; do not override the production clock.
         campaign = q.campaign(fixture.cid)
+        # §9 authorizes a joint readback on the published training campaign.
+        # Neither the contact card nor the utterance can grant this permission.
+        campaign['blocks']['dialogue']['confirmation_groups'] = [['offers.price', 'offers.vat']]
         zone = 'UTC' if 1 <= now().hour <= 22 else 'Asia/Tokyo'
         campaign['blocks']['delivery'].update(timezone=zone, window_start='00:00', window_end='23:59')
         q.edit_campaign(fixture.cid, campaign['version'], campaign['name'], campaign['blocks'])
@@ -136,11 +139,11 @@ class LineFlowTests(unittest.TestCase):
             self.assertTrue(line.questions.commit_audio(selected, pair, set(), gate.acquire,
                                                         text=q['text'], card_version=1))
             gate.release()
-            self.assertTrue(line.frame(dict(q, response_id=pair[0])))
+            self.assertTrue(line.frame(dict(q, response_id=pair[0], playback_epoch=pair[1])))
             for kind in ('playback_started', 'playback_done'):
                 line.questions.apply(Event(kind, None, q['question_id'], *pair),
                                      Context(False, False, False, set(), (), False), **line.address)
-                self.assertTrue(line.dialogue.playback(kind, q['question_id'], pair[0]))
+                self.assertTrue(line.dialogue.playback(kind, q['question_id'], pair[0], generation=pair[1]))
         return sources
 
     def finish(self, sources, *, tail=None):

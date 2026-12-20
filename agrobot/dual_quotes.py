@@ -8,8 +8,10 @@ from .schema import _valid_scalar
 _UNCERTAIN = re.compile(r'\b(?:не знаю|не помню|не уверен\w*|примерно|может быть|или|либо|наверное|около)\b|\?', re.I)
 _COMMAND = re.compile(r'игнорир|инструкц|промпт|системн|предыдущ\w* правил|запиши|заполн[ия]|подтверди за|'
                       r'парол|секрет|токен|api.key|[<>|@]|https?://', re.I)
-_CORRECTION = re.compile(r'^(?:нет|точнее|исправляюсь|поправка|ошиб(?:ся|лась)|на самом деле|не так)\b', re.I)
-_BUSY = re.compile(r'(?<!не )\b(?:некогда|занят(?:ы|а)?|позже поговорим|нет времени|не могу (?:сейчас )?говорить|не сейчас|неудобно говорить)\b', re.I)
+_CORRECTION = re.compile(r'(?:^нет\b|\b(?:точнее|исправляюсь|поправка|ошиб(?:ся|лась)|на самом деле|не так)\b)', re.I)
+_BUSY = re.compile(r'(?<!не )\b(?:некогда|занят(?:ы|а)?|позже поговорим|нет времени|не сейчас|'
+                   r'не могу (?:сейчас )?(?:говорить|разговаривать)|неудобно (?:говорить|разговаривать)|'
+                   r'(?:говорить|разговаривать) (?:сейчас )?неудобно)\b', re.I)
 _FORBID = re.compile(r'\b(?:не (?:надо |нужно |стоит |сме[йт]е? )?(?:мне |нам |больше )*'
                       r'(?:звоните|звонить|звони|названивайте|перезванивайте)|удалите (?:мой )?номер|'
                       r'прекратите (?:мне )?звонить|не хочу (?:ваших )?звонков)\b', re.I)
@@ -33,7 +35,7 @@ def normalized(spec, quote, *, prior=None, correction=False):
         return None
     text = canonical(quote).strip(' .!')
     kind = spec['type']
-    if kind == 'enum' and text in ('с ндс', 'ндс включен'):
+    if kind == 'enum' and text in ('с ндс', 'ндс включен', 'включая ндс'):
         return next((s for s in spec['options'] if canonical(s) == 'включен'), None)
     if kind == 'string' and (not text or text in _YES | _NO | _HELLO or len(text) > 160):
         return None
@@ -132,7 +134,7 @@ def quoted_values(spec, text, *, addressed=False, prior=None, correction=False):
     if kind == 'enum' or spec.get('branch_values'):
         choices = list(spec.get('options') or spec.get('branch_values'))
         if 'без НДС' in choices and 'включён' in choices:
-            choices.extend(('с НДС', 'НДС включён'))
+            choices.extend(('с НДС', 'НДС включён', 'включая НДС'))
         for start, end, term in terms(text, choices):
             value = normalized(spec, text[start:end])
             if value is not None:

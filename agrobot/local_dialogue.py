@@ -759,7 +759,10 @@ class DialogueSession:
                 return _reject('superseded')
             if self._questions is not None:
                 pending = self._questions.state
-        if self._questions is not None:
+        free_turn = (self._individual is not None and self._individual.dialogue.free
+                     and not questions and not references and self._questions is not None
+                     and not pending.open_ids() and not pending.active and not pending.answer_owner)
+        if self._questions is not None and not free_turn:
             readbacks = _interrupted_readbacks(pending, rows, addresses, state.get('schema'))
             preferred = _preferred_clarification(pending, rows, readbacks, work.final, addresses,
                                                   state.get('card'), state)
@@ -814,7 +817,7 @@ class DialogueSession:
             return await self._abort(work, cap['reason'])
         try:
             async with asyncio.timeout(self._timeout):
-                if self._individual is None:
+                if self._individual is None or self._individual.dialogue.free and not free_turn:
                     answer = await self._run(work, 'llm', self._llm.generate, deepcopy(request), work.stop)
                 else:
                     answer = await self._run(work, 'llm', self._individual.generate,
@@ -828,7 +831,16 @@ class DialogueSession:
             return await self._abort(work, 'llm_error')
         if not self._allowed(work, answer):
             return await self._abort(work, 'stale_generation')
-        if not _supported(answer, request, state) or (work.selection and answer['kind'] != 'question'):
+        if free_turn:
+            from .dual_free import prepare, validate as validate_free
+            try:
+                prompt = prepare(self._individual.dialogue, final['text'], self._individual.script)
+                checked = dict(kind='free',question_id=None,references=[],text=validate_free(answer['text'],prompt))
+                if not _same(answer,checked):
+                    raise ValueError
+            except (TypeError, KeyError, ValueError):
+                return await self._abort(work,'unsupported_answer')
+        elif not _supported(answer, request, state) or (work.selection and answer['kind'] != 'question'):
             return await self._abort(work, 'unsupported_answer')
         work.draft = address | answer
         self._record(work, 'draft_checked', references=answer['references'], question_id=answer['question_id'])

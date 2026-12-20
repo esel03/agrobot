@@ -168,7 +168,7 @@ class PhoneDialogue:
     """A single call. WAV in and out is mono PCM16 at the engine's native rate."""
 
     def __init__(self, studio, service, cid, config_version, *, source_id=None,
-                 check_stock=False, manager_version=None, synthetic_observer=None, dual_example=None):
+                 check_stock=False, manager_version=None, synthetic_observer=None, dual_example=None, channel='studio'):
         if synthetic_observer is not None and not Path('/bench52').exists():
             raise PermissionError
         self._synthetic_observer = synthetic_observer
@@ -226,6 +226,8 @@ class PhoneDialogue:
         self.dual_pending = False
         self._playback = None
         self._outgoing = None
+        self._channel = channel
+        self._individual_free = False
         if dual_example is not None:
             if dual_example not in ('repeat', 'vat', 'empty') or check_stock or source_id is not None:
                 raise ValueError('Выберите один режим телефонной беседы')
@@ -237,7 +239,11 @@ class PhoneDialogue:
             if mapping is not None:
                 scope = dict(campaign=cid, contact='training', attempt=self.session,
                              profile=view['manager_version'], plan=mapping['revision'], card=mapping['card_version'])
-                self.individual = DualDialogue(mapping, scope=scope, dual=reviewer, session_id=self.session)
+                self.individual = DualDialogue(mapping, scope=scope, dual=reviewer, session_id=self.session,
+                                               channel=channel)
+                if not mapping['questions'] and mapping.get('purpose_kind') in ('free','agreed'):
+                    self._free = self._individual_free = True
+                    self._question = ''
         self._closed = Event()
         self._turn = Lock()
         self._rid = self._rental = self._card = None
@@ -883,21 +889,38 @@ class PhoneDialogue:
             self.last_kind, self.last_origin = 'collection', 'card'
             self.last_count = len(q['fields'])
             return wav, False
-        raise Conflict('Изменилась карточка во время озвучивания')
+        # The second selection also expired. Do not speak or submit another
+        # review for this turn. Duplex keeps the ordinary finite silence timer.
+        self._outgoing = None
+        self.last_kind, self.last_count = 'interrupted', 0
+        return b'', False
 
     def reviewed_turn(self, text):
         self._outgoing = self._playback = None
         self.individual.final(text)
         if self.individual.stopped:
             return self.goodbye(), True
+        if self._individual_free:
+            from agrobot.dual_free import prepare, generate
+            self._generation_stop = stop = Event()
+            try:
+                request = prepare(self.individual, text, self.view['blocks']['dialogue'])
+                reply = generate(self.studio._llm.backend, request, stop)
+                self._current()
+                wav = self._speak(reply)
+                self._outgoing = self.individual.stage_free(reply)
+            except ValueError:
+                return self.goodbye(), True
+            self.last_origin, self.last_kind, self.last_count = 'qwen', 'dialogue', 0
+            return wav, False
         return self._render_individual(text)
 
-    def bind_audio(self, pcm):
+    def bind_audio(self, pcm, *, generation=None):
         """Track the exact voiced PCM over both PBX legs, never elapsed time."""
         from agrobot.dual_playback import PlaybackProof
         if self.individual is not None and self._outgoing:
             question, self._outgoing = self._outgoing, None
-            self._playback = PlaybackProof(self.individual, question, pcm)
+            self._playback = PlaybackProof(self.individual, question, pcm, generation=generation)
 
     def respond(self, wav: bytes) -> tuple[bytes, bool]:
         with self._turn:

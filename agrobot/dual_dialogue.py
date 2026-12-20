@@ -7,12 +7,13 @@ receipts. There is no network wait in selection, delivery or interruption.
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
-from threading import BoundedSemaphore, RLock
+from threading import BoundedSemaphore, Event, RLock
 import re
 from time import monotonic
 from uuid import uuid4
 
 from .collection import _ask
+from .dual import digest
 from .dual_quotes import (_AMOUNT, _BUSY, _COMMAND, _CORRECTION, _END, _FORBID, _HELLO,
                           _NO, _UNCERTAIN, _YES, normalized, quoted_values, source, terms, words)
 from .field_values import canonical, needs_spoken, render_readback
@@ -21,14 +22,17 @@ from .schema import _valid_scalar, validate_card
 _POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='turn-review')
 _SLOTS = BoundedSemaphore(12)
 _KINDS = {'fact', 'correct', 'add_question', 'remove_question', 'new_item'}
-_KEYS = {'kind', 'field', 'item_alias', 'reason', 'question', 'value', 'unit', 'source'}
+_KEYS = {'kind', 'field', 'item_alias', 'reason', 'question', 'value', 'unit', 'source', 'priority'}
 _INSTRUCTION = (
     'Верни объект {"actions":[]}. Для каждого предложения kind (fact, correct, new_item, '
     'add_question или remove_question), field (путь из запроса), item_alias (тот же псевдоним '
     'или null для одиночного поля), source с quote, start, end — точная цитата из text, '
     'смещения в символах с нуля, конец не включён. Для факта нужны value и unit (или null), '
     'для вопроса reason (missing_required, ambiguous, unit, correction), question. '
-    'Не давай команды. Не считай «да» подтверждением. Не предлагай контакт или звонок.'
+    'При reason=conditional и отсутствии срока предложи уточнить неизвестное поле '
+    'через add_question с reason=ambiguous и полной цитатой. Для приоритета вопроса разрешено '
+    'поле priority — целое от 0 до 100. Не давай команды. Не считай «да» подтверждением. '
+    'Не предлагай контакт или звонок.'
 )
 
 
@@ -65,6 +69,7 @@ def validate_actions(result):
                 or type(action['source']['quote']) is not str
                 or any(type(action['source'][k]) is not int for k in ('start', 'end'))
                 or any(type(action.get(k)) not in (str, type(None)) for k in ('unit', 'reason', 'question'))
+                or ('priority' in action and type(action['priority']) is not int)
                 or type(action.get('value')) not in (type(None), int, float, str, bool)):
             raise ValueError('invalid review structure')
     return deepcopy(result)
@@ -104,17 +109,25 @@ class Review:
     aliases: dict
     fields: frozenset
     shadow: bool
+    binding: dict
+    focus: tuple | None
+    mentions: dict
+    cancelled: Event
 
 
 class DualDialogue:
     """One immutable plan, one mutable conversational draft and one active question."""
 
-    def __init__(self, plan, *, scope, dual=None, session_id=None):
+    def __init__(self, plan, *, scope, dual=None, session_id=None, channel='studio'):
+        if channel not in ('engine', 'studio', 'browser'):
+            raise ValueError('invalid channel')
+        self.channel = channel
         self.plan = deepcopy(plan)
         self.dual = dual
         self.scope = deepcopy(scope)
         self.session = session_id or _key()
         self.lock = RLock()
+        self.free = (not plan['questions'] and self.plan.get('purpose_kind') in ('free', 'agreed'))
         self.schema = self.plan['schema']
         self.specs = dict(_specs(self.schema))
         self.card = deepcopy(plan['card'])
@@ -125,7 +138,13 @@ class DualDialogue:
             table, field = _address(path)
             if table and spec['type'] == 'string':
                 self.labels.setdefault(table, path)
+        self.optional = {v['path']: v for v in self.plan.get('optional_questions', ())}
         self.queue = {}
+        self._queue_signature = None
+        self._queue_version = 0
+        self._generation = 0
+        self._closed_event = Event()
+        self._quiet = False
         self.pending = {}
         self.attempts = {}
         self.deferred = set()
@@ -192,7 +211,7 @@ class DualDialogue:
         item = _key()
         rows.append(dict(item_id=item))
         for key, spec in self.specs.items():
-            if _address(key)[0] == table:
+            if _address(key)[0] == table and key not in self.optional:
                 self.queue.pop((key, None), None)
                 self.queue[key, item] = _question(key, item, spec)
         self._record((path, item), value, proof)
@@ -215,13 +234,35 @@ class DualDialogue:
             return False
         if not old and previous == value and addr not in self.queue:
             return False
-        if old:
-            old['status'] = 'superseded'
+        prior = old or next((v for v in reversed(self.changes)
+                             if (v['field'], v['item_id']) == addr), None)
+        unit_source = None
+        if spec.get('unit') and normalized(spec, proof['quote']) is None:
+            # A bare correction requires an exact local chain to a prior utterance,
+            # not a unit copied from the field descriptor or another row.
+            if not prior or prior['unit'] != spec['unit']:
+                return False
+            unit_source = prior.get('unit_source') or prior['source']
+            if normalized(spec, unit_source['quote']) is None:
+                return False
+        if prior and prior['status'] != 'superseded':
+            prior['status'] = 'superseded'
+            if prior.get('confirmation'):
+                row = self._row(*addr)
+                base = self._initial
+                if table:
+                    base = next((r for r in base.get(table, ()) if r['item_id']==item), {})
+                if field in base:
+                    row[field] = base[field]
+                else:
+                    row.pop(field, None)
         self.version += 1
         check = needs_spoken(spec)
         change = dict(table_id=table, item_id=item, field=path, value=value,
                       unit=spec.get('unit'), previous=previous, version=self.version,
-                      source=proof, confirmation=None, status='pending' if check else 'accepted')
+                      source=proof, unit_source=deepcopy(unit_source),
+                      replaces_version=prior['version'] if prior else None,
+                      confirmation=None, status='pending' if check else 'accepted')
         self.changes.append(change)
         self.queue.pop(addr, None)
         self.recheck.pop(addr, None)
@@ -252,7 +293,8 @@ class DualDialogue:
             addr = field['field'], field['item_id']
             item = self.pending.pop(addr)
             item.update(status='confirmed', confirmation=dict(
-                source(turn, 0, len(turn['text'])), question_id=played['id'], response_id=played['response_id']))
+                source(turn, 0, len(turn['text'])), question_id=played['id'], response_id=played['response_id'],
+                generation=played['generation'], fields=deepcopy(group)))
             self._row(*addr)[_address(addr[0])[1]] = item['value']
             self._branch(addr, item['value'])
             self.attempts.pop(addr, None)
@@ -283,7 +325,7 @@ class DualDialogue:
                     mentions.setdefault(table, []).append((start, end, item))
         return {k: sorted(v) for k, v in mentions.items()}
 
-    def _target(self, path, start, end, focus, mentions):
+    def _target(self, path, start, end, focus, mentions, *, text=None):
         table, _ = _address(path)
         if not table:
             return None
@@ -292,7 +334,7 @@ class DualDialogue:
         if before:
             return before[-1][2]
         if rows and rows[0][0] >= end and not re.search(
-                r'[.!;]|\b(?:еще|ещё|также|отдельно)\b', self.turns[-1]['text'][end:rows[0][0]], re.I):
+                r'[.!;]|\b(?:еще|ещё|также|отдельно)\b', (text if text is not None else self.turns[-1]['text'])[end:rows[0][0]], re.I):
             return rows[0][2]
         if focus and _address(focus[0])[0] == table:
             return focus[1]
@@ -301,9 +343,9 @@ class DualDialogue:
             return ids[0]
         return None
 
-    def _extract(self, turn, focus, correction):
-        text = turn['text']
-        mentions = self._mentions(turn)
+    def _extract(self, turn, focus, correction, *, start_at=0, stop_at=None):
+        text = turn['text'][start_at:stop_at]
+        mentions = self._mentions_by_turn
         proposals = {}
         for path, spec in self.specs.items():
             table, _ = _address(path)
@@ -312,6 +354,16 @@ class DualDialogue:
                 if len({item for _, _, item in mentions[table]}) == 1:
                     self.recheck.pop((path, None), None)
                 continue
+            if path in self.optional and spec['type'] == 'string':
+                label = re.escape(spec.get('label', ''))
+                match = re.fullmatch(rf'{label}\s*[:—-]\s*([^,.!?;]+)[.!]?', text, re.I)
+                if match:
+                    start, end = match.span(1)
+                    item = self._target(path, start_at+start, start_at+end, focus, mentions)
+                    value = normalized(spec, match[1])
+                    if value and self._location(path, item):
+                        self._record((path, item), value, source(turn, start_at+start, start_at+end))
+                    continue
             if spec['type'] == 'string' and not addressed and not spec.get('branch_values'):
                 continue
             if not addressed and not table and (path, None) not in self.queue:
@@ -321,6 +373,7 @@ class DualDialogue:
             prior = self.pending.get(focus, {}).get('value', self._value(focus)) if addressed else None
             for start, end, value in quoted_values(spec, text, addressed=addressed, prior=prior,
                                                     correction=correction and addressed):
+                start, end = start + start_at, end + start_at
                 item = self._target(path, start, end, focus, mentions)
                 proof = source(turn, start, end)
                 if table and item is None:
@@ -335,12 +388,22 @@ class DualDialogue:
                     continue
                 if self._location(*addr):
                     proposals.setdefault(addr, {})[(start, end)] = (value, proof)
+        recorded = []
         for addr, spans in proposals.items():
-            if len(spans) == 1:
-                self._record(addr, *next(iter(spans.values())))
+            if len({(type(v),v) for v,_ in spans.values()}) == 1:
+                if self._record(addr, *next(iter(spans.values()))):
+                    recorded.append(addr)
             else:
                 self.recheck[addr] = 'ambiguous'
-        self._mentions_by_turn = mentions
+        return recorded
+
+    def _withdraw(self, addr):
+        old = self.pending.pop(addr, None)
+        if old:
+            old['status'] = 'superseded'
+            self.queue[addr] = _question(*addr, self.specs[addr[0]], reason='correction')
+            self.recheck[addr] = 'correction'
+            self.version += 1
 
     def _apply_local(self, turn):
         text, phrase = turn['text'], words(turn['text'])
@@ -352,7 +415,7 @@ class DualDialogue:
             self.stopped = 'busy'
         elif _END.search(phrase) or phrase in ('пока', 'отмена', 'закончим', 'отбой', 'не надо'):
             self.stopped = 'ended'
-        if self.stopped:
+        if self.stopped or self.free:
             return
         if prior and prior['fields'] and phrase in _YES:
             self._confirm(prior, turn)
@@ -376,28 +439,52 @@ class DualDialogue:
             focus = self._interrupted['path'], self._interrupted['item_id']
         self._interrupted = None
         if _UNCERTAIN.search(text):
-            if focus:
-                self._failed(focus, 'ambiguous')
+            if focus and _CORRECTION.match(text):
+                self._withdraw(focus)
+            if focus and prior:
+                self._failed(focus, 'correction' if _CORRECTION.match(text) else 'ambiguous')
             return
         before = self.version
-        self._extract(turn, focus, correction)
+        self._mentions_by_turn = self._mentions(turn)
+        # Re-evaluate each explicit self-correction in the same source turn.
+        # Offsets are always mapped back to the original, unsplit transcript.
+        cuts = [m.start() for m in _CORRECTION.finditer(text) if m.start()]
+        initial = self._extract(turn, focus, correction, stop_at=cuts[0] if cuts else None)
+        for i, cut in enumerate(cuts):
+            measured = [a for a in initial if self.specs[a[0]].get('unit')]
+            anchor = measured[0] if len(measured)==1 else focus if not measured else None
+            initial = self._extract(turn, anchor, True, start_at=cut,
+                                    stop_at=cuts[i+1] if i+1<len(cuts) else None)
+            if anchor and anchor not in initial and not initial:
+                self._withdraw(anchor)
         if (prior and prior['fields'] and _CORRECTION.match(text) and before == self.version
                 and not self._mentions_by_turn):
             # A correction we could not decode is never assent to an old price.
             # Ask for the field again and preserve the discarded candidate.
             addr = focus
             if addr in self.pending:
-                self.pending.pop(addr)['status'] = 'superseded'
-                self.queue[addr] = _question(*addr, self.specs[addr[0]], reason='correction')
+                self._withdraw(addr)
                 self._failed(addr, 'correction')
                 return
         if prior and before == self.version and focus and focus not in self.deferred:
             reason = 'unit' if self.specs[focus[0]].get('unit') and _AMOUNT.search(text) else 'ambiguous'
             self._failed(focus, reason)
 
+    @property
+    def queue_version(self):
+        # IDs generated for playback are deliberately not part of queue identity.
+        # A rephrased delivery of an unchanged field is still the same queue.
+        identity = digest([list(self.queue.values()),
+            [(p,i,c['version']) for (p,i),c in self.pending.items()],
+            list(self.recheck.items()), sorted(self.deferred,key=str), self.stopped])
+        if identity != self._queue_signature:
+            self._queue_version += 1
+            self._queue_signature = identity
+        return self._queue_version
+
     def _review_request(self, turn, options):
         allowed = frozenset(options['fields'])
-        if 'text' not in allowed or _COMMAND.search(turn['text']):
+        if 'text' not in allowed or set(self.specs)-allowed or _COMMAND.search(turn['text']):
             return
         aliases = {item['item_id']: 'i'+_key()[:12] for table in self.labels for item in self.card.get(table, ())}
         visible = []
@@ -414,6 +501,10 @@ class DualDialogue:
                 if addr in self.queue or addr in self.pending:
                     reason = self.queue.get(addr, {}).get('reason', 'confirmation')
                     visible.append(dict(field=path, item_alias=alias, reason=reason))
+                elif path in self.optional and row.get(field) is None and addr not in self.deferred:
+                    rule = self.optional[path]
+                    if any(terms(turn['text'],rule['trigger_terms'])):
+                        visible.append(dict(field=path,item_alias=alias,reason='conditional'))
                 value = self.pending.get(addr, {}).get('value', row.get(field))
                 if value is not None:
                     known.append(dict(field=path, item_alias=alias, value=value, unit=spec.get('unit')))
@@ -425,7 +516,10 @@ class DualDialogue:
                                  if not _COMMAND.search(t['text'])])
         ticket = Review(self.session, turn['turn_id'], self.version, turn['number'], turn['revision'],
                         options['revision'], monotonic() + options['timeout'], {v: k for k, v in aliases.items()},
-                        allowed, options['shadow'])
+                        allowed, options['shadow'],
+                        dict(session=self.session, channel=self.channel, turn=turn['turn_id'],
+                             revision=turn['revision'], queue=self.queue_version, card=self.version),
+                        self._focus, deepcopy(self._mentions_by_turn), self._closed_event)
         return ticket, payload
 
     @staticmethod
@@ -437,7 +531,9 @@ class DualDialogue:
         instruction = _INSTRUCTION + ' Интервалы слов в text в порядке следования: ' + str(offsets)
         response = provider.request('turn_review', scope=scope, event=ticket.event,
                                     version=f'{ticket.number}/{ticket.revision}/{ticket.version}',
-                                    payload=payload, instruction=instruction, validate=validate_actions)
+                                    payload=payload, instruction=instruction, validate=validate_actions,
+                                    binding=ticket.binding, deadline=ticket.deadline,
+                                    still_valid=lambda: not ticket.cancelled.is_set())
         return response, monotonic()
 
     def _submit(self, turn):
@@ -501,16 +597,33 @@ class DualDialogue:
                 return 'unverified'
             return 'closed'
         if kind == 'add_question':
+            if not 0 <= action.get('priority', 0) <= 100:
+                return 'priority'
             if action.get('reason') not in ('missing_required', 'ambiguous', 'unit', 'correction'):
                 return 'reason'
             if self._value(addr) is not None or addr in self.pending or addr in self.deferred:
                 return 'closed'
-            if item and item != self._target(path, span['start'], span['end'], self._focus, self._mentions_by_turn):
+            if item and item != self._target(path, span['start'], span['end'], ticket.focus, ticket.mentions, text=turn['text']):
                 return 'item'
+            # A matching proposal may raise priority within its existing group.
+            # The published type, confirmation and approved wording stay immutable.
             if addr in self.queue:
+                q = self.queue[addr]
+                if (q.get('purpose','collect')!='collect' or addr in self.recheck
+                        or q['reason'] not in ('missing','conditional')):
+                    return 'purpose'
+                priority = min(action.get('priority',0), self.optional.get(path,{}).get('priority',100))
+                if (priority>q['priority'] and (not table or
+                        (any(r[2]==item for r in ticket.mentions.get(table,())) or ticket.focus==addr))):
+                    q['priority'] = priority
+                    return 'reprioritized'
                 return 'duplicate'
-            # Wording must have been approved locally. A model cannot expand the script.
-            self.queue[addr] = _question(path, item, spec)
+            rule = self.optional.get(path)
+            if (not rule or spec.get('required_for_completion') or not any(
+                    terms(proof['quote'],rule['trigger_terms']))):
+                return 'not_planned'
+            self.queue[addr] = _question(path,item,spec,text=rule['text'],reason='conditional',
+                                         priority=rule['priority'])
             return 'queued'
         if (addr in self.pending and self.pending[addr]['value'] == action.get('value')
                 and self.pending[addr]['unit'] == action.get('unit')
@@ -520,7 +633,7 @@ class DualDialogue:
             return 'closed'
         if action.get('unit') != spec.get('unit') or not _valid_scalar(spec, action.get('value')):
             return 'unit_or_type'
-        if item and item != self._target(path, span['start'], span['end'], self._focus, self._mentions_by_turn):
+        if item and item != self._target(path, span['start'], span['end'], ticket.focus, ticket.mentions, text=turn['text']):
             return 'item'
         addressed = self._focus == addr
         correction = kind == 'correct' and addressed and _CORRECTION.match(turn['text'])
@@ -542,10 +655,11 @@ class DualDialogue:
 
     def _accept(self, ticket, result, arrived):
         if (self.closed or self.stopped or ticket.session != self.session or not self.turns
-                or ticket.event in self._accepted or ticket.version != self.version
+                or ticket.event in self._accepted or not 1 <= ticket.number <= len(self.turns)
                 or arrived >= ticket.deadline):
             return 'stale'
-        turn = self.turns[-1]
+        turn = self.turns[ticket.number-1]
+        stale = ticket.version != self.version or ticket.number != len(self.turns)
         if (ticket.event, ticket.number, ticket.revision) != (turn['turn_id'], turn['number'], turn['revision']):
             return 'stale'
         if self.dual is None or not self.dual.current('turn_review', self.scope['campaign'], ticket.policy):
@@ -557,7 +671,10 @@ class DualDialogue:
             return 'shadow'
         for action in sorted(actions, key=lambda a: a['kind'] != 'new_item'):
             try:
-                outcome = self._proposal(action, ticket, turn)
+                # An old statement may still warrant an open clarification,
+                # never write its fact over a subsequent final.
+                outcome = ('stale' if stale and action['kind'] != 'add_question'
+                           else self._proposal(action, ticket, turn))
             except (TypeError, KeyError, ValueError, IndexError):
                 outcome = 'invalid'
             self._answers.setdefault(str(turn['number']), []).append(outcome)
@@ -583,18 +700,25 @@ class DualDialogue:
         head = self.pending[addr]
         table, field = _address(addr[0])
         group = [head]
-        # Only combine the paired tax condition with a measurement on this row.
-        vat = self.pending.get(('offers.vat', addr[1]))
-        price = self.pending.get(('offers.price', addr[1]))
-        if (table == 'offers' and field in ('price', 'vat') and vat and price
-                and all((v['field'], v['item_id']) not in self.deferred for v in (vat, price))):
-            group = [price, vat]
+        # Grouping is a publication right, never implied by similar field names.
+        for paths in self.plan.get('confirmation_groups', ()):
+            if (addr[0] in paths and all((p, addr[1]) in self.pending and
+                    (p, addr[1]) not in self.deferred and _address(p)[0] == table for p in paths)):
+                group = [self.pending[p, addr[1]] for p in paths]
+                break
         label = self._label(addr)
         if len(group) > 1:
-            tax = 'с НДС' if vat['value'] == 'включён' else vat['value']
-            unit = 'рублей за тонну' if price['unit'] == '₽/т' else price['unit']
-            text = f"Цена {price['value']} {unit} {tax}, верно?"
-        else:
+            parts = []
+            for v in group:
+                spec = self.specs[v['field']]
+                part = render_readback(spec, v['value'], self._row(*addr))
+                # Joint questions use every published value and unit once.
+                if spec.get('readback') and not part.endswith(', верно?'):
+                    group = [head]
+                    break
+                parts.append(part.removesuffix(', верно?'))
+            text = ', '.join(parts) + ', верно?'
+        if len(group)==1:
             text = render_readback(self.specs[head['field']], head['value'], self._row(*addr))
         text = text.replace('₽/т', 'рублей за тонну')
         if label and canonical(label) not in canonical(text):
@@ -603,7 +727,7 @@ class DualDialogue:
         return dict(path=group[0]['field'], item_id=addr[1], text=text, fields=fields, reason='confirmation')
 
     def _choose(self):
-        if self.closed or self.stopped:
+        if self.closed or self.stopped or self.free:
             return None
         for addr, reason in self.recheck.items():
             if reason not in ('correction', 'ambiguous_item') or addr in self.deferred:
@@ -663,7 +787,7 @@ class DualDialogue:
             self._seen[event] = revision, text
             turn = dict(turn_id=event, number=len(self.turns)+1, revision=revision, role='subscriber', text=text)
             self.turns.append(turn)
-            self._reselected = False
+            self._reselected = self._quiet = False
             self._mentions_by_turn = {}
             self._focus = ((self._played['path'], self._played['item_id']) if self._played else None)
             if diversion:
@@ -678,13 +802,17 @@ class DualDialogue:
     def before_audio(self):
         """Single re-selection, before the first frame only. Never wait for a worker."""
         with self.lock:
-            if self._reselected or self._selected and self._selected['response_id']:
+            if self._quiet or self._selected and self._selected['response_id']:
                 return False
             self._drain()
             new = self._choose()
             old = {k: v for k, v in (self._selected or {}).items() if k not in ('id', 'response_id', 'started')}
             if (new or {}) == old:
                 return False
+            if self._reselected:
+                self._quiet = True
+                self._selected = None
+                return True
             self._reselected = True
             self._select()
             return True
@@ -706,19 +834,37 @@ class DualDialogue:
                     and self.specs[q['path']].get('unit') == '₽/т'
                     and type(self._value((q['path'], q['item_id']))) in (int, float))
 
-    def sent(self, question_id, response_id):
+    def stage_free(self, text, *, identity=None):
+        """Mark only the approved response as pending, without creating a question."""
+        from .dual_free import prepare, validate
+        with self.lock:
+            if not self.turns or self._selected:
+                raise ValueError('free response out of order')
+            validate(text, prepare(self,self.turns[-1]['text']))
+            self._selected = dict(id=identity or _key(), path=None, item_id=None, text=text,
+                                  reason='free',fields=[],response_id=None,started=False)
+            return self._selected['id']
+
+    def sent(self, question_id, response_id, *, generation=None):
         with self.lock:
             if (not self._selected or self._selected['id'] != question_id or self._selected['response_id']
                     or type(response_id) is not str or not response_id.strip() or self.closed):
                 return False
-            self._selected['response_id'] = response_id
+            if generation is not None and (type(generation) is not int or generation < 0):
+                return False
+            self._generation += 1
+            self._selected.update(response_id=response_id, legacy_generation=generation is None,
+                                  generation=self._generation if generation is None else generation)
             return True
 
-    def playback(self, kind, question_id, response_id):
+    def playback(self, kind, question_id, response_id, *, generation=None):
         with self.lock:
             q = self._selected
             if (not q or q['id'] != question_id or q['response_id'] != response_id or not response_id
-                    or self.closed or kind not in ('playback_started', 'playback_done', 'playback_aborted')):
+                    or self.closed or kind not in ('playback_started', 'playback_done', 'playback_aborted')
+                    or generation is None and not q.get('legacy_generation')
+                    or generation is not None and (type(generation) is not int or q['generation'] != generation)):
+
                 return False
             if kind == 'playback_started':
                 if q['started']:
@@ -727,11 +873,12 @@ class DualDialogue:
             elif kind == 'playback_done':
                 if not q['started']:
                     return False
-                self._played, self._selected = q, None
+                self._played, self._selected = (q if q['path'] else None), None
             else:
-                self._interrupted, self._selected = q, None
+                self._interrupted, self._selected = (q if q['path'] else None), None
             self.deliveries.append(dict(question_id=q['id'], response_id=response_id, text=q['text'],
-                                        kind=kind, fields=deepcopy(q['fields']), turn_number=len(self.turns),
+                                        kind=kind, generation=q['generation'],
+                                        fields=deepcopy(q['fields']), turn_number=len(self.turns),
                                         path=q['path'], item_id=q['item_id']))
             return True
 
@@ -739,13 +886,15 @@ class DualDialogue:
         with self.lock:
             q = self._selected
             if q and q['response_id']:
-                self.playback('playback_aborted', q['id'], q['response_id'])
+                self.playback('playback_aborted', q['id'], q['response_id'],generation=q['generation'])
             elif q:
-                self._interrupted, self._selected = q, None
+                self._interrupted, self._selected = (q if q['path'] else None), None
 
     def snapshot(self):
         with self.lock:
             return deepcopy(dict(schema=self.schema, initial_card=self._initial, card=self.card,
+                                 evidence_version=2, confirmation_groups=self.plan.get('confirmation_groups',[]),
+                                 queue_version=self.queue_version,
                                  profile_version=self.scope['profile'], plan_revision=self.scope['plan'],
                                  card_version=self.scope['card'], stage=self.plan.get('stage'),
                                  turns=self.turns, changes=self.changes, deliveries=self.deliveries,
@@ -761,6 +910,7 @@ class DualDialogue:
                 self.interrupt()
                 self._drain()
                 self.closed = True
+                self._closed_event.set()
                 self._drain()
                 for addr in self.pending:
                     self._issue(addr, 'unconfirmed')
