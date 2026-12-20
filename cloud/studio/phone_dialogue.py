@@ -395,6 +395,8 @@ class PhoneDialogue:
 
     def _generate(self, request, schema, stop):
         self._current()
+        if request.get('_phone_turn') and (self.view.get('profile_assisted') or self.individual is not None):
+            request = dict(request, _profile_budget=True)
         try:
             raw = self.studio._llm.backend.generate_structured(request, schema, stop)
             if not raw or stop.is_set():

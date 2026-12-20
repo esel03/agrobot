@@ -353,6 +353,8 @@ def _answer(backend, brief, text, history, decision, stop, *, offer=None):
     request = dict(instruction=command, settings=data, history=history[-3:], input=text,
                    recognized={'topic': 'предложение партии'} if offer else decision,
                    clarification=focus)
+    if isinstance(brief.get('branches'), list):
+        request['_profile_budget'] = True
     rules = dict(type='object', additionalProperties=False, required=['text'], properties={'text': dict(type='string')})
     raw = backend.generate_structured(request, rules, stop)
     if not raw or stop.is_set():

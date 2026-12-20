@@ -38,6 +38,24 @@ def _prompt(request, *, compact=False):
             '<|im_start|>assistant\n<think>\n\n</think>\n\n').encode()
 
 
+def _profile_tokens(model, request, context, reserve):
+    """Measure the exact encoded prompt. Never shorten the assigned action or current turn."""
+    if type(context) is not int or type(reserve) is not int or not 0 < reserve < context:
+        raise ValueError('context overflow')
+    current = dict(request)
+    current.pop('_profile_budget', None)
+    while True:
+        tokens = model.tokenize(_prompt(current), add_bos=False, special=True)
+        if len(tokens) <= context - reserve:
+            return tokens
+        if current.get('examples'):
+            current.pop('examples')
+        elif current.get('history'):
+            current['history'] = current['history'][1:]
+        else:
+            raise ValueError('context overflow')
+
+
 class _Qwen:
     def __init__(self, path, layers):
         import llama_cpp
@@ -65,20 +83,29 @@ class _Qwen:
     def generate_structured(self, request, schema, stop):
         if stop.is_set():
             return None
-        prompt = _prompt(request)
+        managed = request.get('_profile_budget') is True or (
+            request.get('task') == 'question' and 'manager' in request and 'context' in request)
+        prompt = None if managed else _prompt(request)
         form = None
         if request.get('task') == 'interpret' and schema == response_schema(request):
             form = choice_form(request)
         batched = getattr(self, '_batched', False)
         model = self._llama.model if batched else self._llama
         limit = 4096 - _OUTPUT_TOKENS
+        if managed:
+            if batched:
+                from .qwen_schedule import CONTEXT
+                context = min(CONTEXT, self._llama.ll.llama_n_ctx_seq(self._llama.ctx))
+            else:
+                context = self._llama.n_ctx()
+            tokens = _profile_tokens(model, request, context, _OUTPUT_TOKENS)
         if form:
             tokens = model.tokenize(_prompt(form[0], compact=True), add_bos=False, special=True)
             if len(tokens) > limit:
                 form = None
         if form:
             schema = form[1]
-        else:
+        elif not managed:
             tokens = model.tokenize(prompt, add_bos=False, special=True)
             if len(tokens) > limit:
                 raise ValueError('context overflow')

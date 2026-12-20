@@ -352,6 +352,10 @@ class Dual:
                 status = 'revoked'
             with closing(self.connect()) as db, db:
                 if claimed:
+                    row = db.execute("SELECT state FROM dual_jobs WHERE owner=? AND job=? AND request_alias=?",
+                                     (self.owner, job, alias)).fetchone()
+                    if row and row[0] in ('cancelled', 'deadline', 'revoked'):
+                        status = row[0]
                     db.execute("""UPDATE dual_jobs SET state=? WHERE owner=? AND job=? AND request_alias=?
                                 AND state='pending'""", (status, self.owner, job, alias))
                 self._audit(db, campaign, operation, rev, job, status, started, getattr(control, 'usage', {}))

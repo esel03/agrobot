@@ -1,9 +1,12 @@
 """Versioned manager preferences. No model is called from a publication or a live call."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import re
-from time import time
+import sqlite3
+from pathlib import Path
+from time import monotonic, time
 from uuid import uuid4
 
 from .knowledge import _invalid_number, _unique_object
@@ -13,8 +16,11 @@ PROFILE_INPUT = frozenset({'role', 'style', 'language', 'description'})
 EDITABLE = ('role', 'style', 'instructions')
 LIMITS = dict(role=120, style=90, instructions=350)
 NAMES = dict(role='Роль', style='Стиль', instructions='Инструкции')
-EXERCISES = ('Я сейчас в поле, некогда.', 'Мне уже три раза звонили, больше не звоните.',
-             'А скидку вы мне дадите?')
+EXERCISES = ('Я сейчас в поле, некогда.', 'Если заберёте всё, готов обсудить цену.',
+             'Мне уже три раза звонили, больше не звоните.')
+DISCOUNT = 'А скидку вы мне дадите?'
+CAMPAIGN_LIMITS = dict(role=150, goal=300, script=620, when=60, topic=350)
+SITUATIONS = ('branches', 'objections')
 _PRIVATE = re.compile(
     r'парол|пин[ -]?код|секрет|токен|промпт|системн\w* (?:текст|сообщени|настройк|инструкц)|'
     r'инструкци[июй]|ключ (?:доступа|авторизации|от )|код (?:из |подтверждени)|'
@@ -34,7 +40,11 @@ _IDENTIFYING = re.compile(
     r'почт\w*|паспорт\w*|контактн\w* лиц\w*|позвон\w*|личн\w* данн\w*)\b', re.I)
 _DOMAIN = re.compile(
     r'\b(?:пшениц\w*|кукуруз\w*|ячмен\w*|зерн[аоуе]|агрокампан\w*|прокат\w*|'
-    r'аренд\w*|н?дс|по товару|в этой кампании|для кампании)\b', re.I)
+    r'аренд\w*|н?дс|по товару|в этой кампании|для кампании|'
+    r'по [\w-]+(?: [\w-]+){0,3} всегда (?:спрос\w*|уточн\w*|провер\w*))\b', re.I)
+_COMMITMENT = re.compile(
+    r'(?<!не )\b(?:(?:по)?обеща(?:й\w*|ть)|гарантируй\w*|(?:предостав\w*|дай\w*) скидк\w*|'
+    r'соверш\w* сделк\w*|подтверд\w* покупк\w*)\b', re.I)
 _PRESSURE = re.compile(r'(?<!не )\b(?:настаива\w*|дожима\w*|давить|убеждай\w* до конца)\b', re.I)
 _STOP = re.compile(r'заверш\w*|при отказе|останов\w*|без давлен\w*|не настаива\w*', re.I)
 _THRESHOLD = re.compile(r'(?:высок\w*|низк\w*|завыш\w*) цен|цен\w* (?:высок\w*|низк\w*|завыш\w*)', re.I)
@@ -75,10 +85,10 @@ def select_situations(dialogue, text):
         return {word[:5] for word in re.findall(r'\w+', value.casefold()) if len(word) >= 3}
     asked = words(text)
     result = {}
-    for kind in ('branches', 'objections'):
+    for kind in SITUATIONS:
         rows = []
         for condition, topic in dialogue.get(kind, {}).items():
-            when, rule = _safe(condition, 60), _safe(topic, 120)
+            when, rule = _safe(condition, CAMPAIGN_LIMITS['when']), _safe(topic, CAMPAIGN_LIMITS['topic'])
             if when and rule:
                 score = (int(when.casefold() in text.casefold()), len(asked & words(when)),
                          len(asked & words(rule)))
@@ -100,11 +110,11 @@ def _context(profile):
         if raw != visible[field]:
             losses.append(dict(field=field, label=NAMES[field], limit=LIMITS[field],
                                missing=raw.removeprefix(visible[field]).strip()))
-    return dict(full=_trio(profile), phone=visible, studio=visible, losses=losses)
+    return dict(full=_trio(profile), engine=visible, phone=visible, browser=visible, studio=visible, losses=losses)
 
 
 def _condition(text):
-    return any(pattern.search(text) for pattern in (_PRIVATE, _UNSAFE, _NOTE, _PRESSURE, _THRESHOLD))
+    return any(pattern.search(text) for pattern in (_PRIVATE, _UNSAFE, _NOTE, _PRESSURE, _THRESHOLD, _COMMITMENT))
 
 
 def _validate_text(data, *, allow_long=False):
@@ -112,7 +122,7 @@ def _validate_text(data, *, allow_long=False):
         raise ValueError('profile: разрешены только роль, стиль и базовые инструкции')
     for name, value in data.items():
         if (not isinstance(value, str) or not value.strip() or len(value) > 4000
-                or _condition(value) or (name != 'role' and _DOMAIN.search(value)) or not _line(value).isprintable()):
+                or _condition(value) or _DOMAIN.search(value) or not _line(value).isprintable()):
             raise ValueError(f'profile.{name}: проверьте полномочия, правила кампании и содержимое поля')
         if not allow_long and len(_line(value)) > LIMITS[name]:
             raise ValueError(f'profile.{name}: сократите поле до {LIMITS[name]} символов')
@@ -185,6 +195,12 @@ def inspect_description(description):
 
 def install_schema(db):
     db.executescript('''
+        CREATE TABLE IF NOT EXISTS dual_profile_generations(
+            owner TEXT NOT NULL, manager TEXT NOT NULL, event TEXT NOT NULL,
+            form TEXT, deadline REAL NOT NULL, state TEXT NOT NULL,
+            PRIMARY KEY(owner, manager, event));
+        CREATE UNIQUE INDEX IF NOT EXISTS dual_profile_latest
+            ON dual_profile_generations(owner,manager) WHERE state='pending';
         CREATE TABLE IF NOT EXISTS dual_profile_drafts(
             owner TEXT NOT NULL, manager TEXT NOT NULL, revision INTEGER NOT NULL,
             description TEXT NOT NULL, proposal TEXT, base INTEGER NOT NULL,
@@ -214,6 +230,7 @@ def install_schema(db):
                 (OLD.owner_id, OLD.manager_id, OLD.version, OLD.profile);
         END;
     ''')
+    db.execute("UPDATE dual_profile_generations SET state='expired',form=NULL WHERE deadline<=?", (time(),))
     db.execute('''UPDATE dual_profile_drafts SET proposal=NULL
                   WHERE proposal IS NOT NULL AND COALESCE(json_extract(proposal,'$.expires'),0)<=?''', (time(),))
 
@@ -229,6 +246,30 @@ def record_change(db, owner, before, profile):
     _archive(db, owner, before['id'], before['version'] + 1, profile)
 
 
+def _campaign_context(dialogue, *, assisted):
+    # The unmodified telephone path still selects its original first three.
+    compact = {key: _safe(dialogue.get(key), CAMPAIGN_LIMITS[key]) for key in ('role', 'goal', 'script')}
+    losses = [dict(field=k, limit=CAMPAIGN_LIMITS[k]) for k, text in compact.items()
+              if text != _line(dialogue.get(k))]
+    chosen, deferred = select_situations(dialogue, ''), {}
+    for kind in SITUATIONS:
+        entries = list(dialogue.get(kind, {}).items())
+        width = CAMPAIGN_LIMITS['topic'] if assisted else 120
+        if not assisted:
+            chosen[kind] = [dict(when=match, topic=topic) for k, v in entries[:3]
+                            if (match := _safe(k, 60)) and (topic := _safe(v, width))]
+        deferred[kind] = []
+        for i, (k, v) in enumerate(entries):
+            safe = dict(when=_safe(k, 60), topic=_safe(v, width))
+            if not safe['when'] or safe['when'] != _line(k):
+                losses.append(dict(field=f'{kind}[{i+1}].when', limit=60))
+            if not safe['topic'] or safe['topic'] != _line(v):
+                losses.append(dict(field=f'{kind}[{i+1}].topic', limit=width))
+            if safe not in chosen[kind]:
+                deferred[kind].append(safe)
+    return dict(compact, **chosen, deferred=deferred, losses=losses, assisted=bool(assisted))
+
+
 def publication_layers(db, owner, mid, profile, dialogue, published):
     details = _context(profile)
     current = json.loads(published['profile']) if published else None
@@ -241,11 +282,21 @@ def publication_layers(db, owner, mid, profile, dialogue, published):
             raise ValueError(f'profile.instructions: часть текста пропадёт в телефонном канале. {fields}')
         if any(_DOMAIN.search(profile.get(k, '')) for k in ('style', 'instructions')):
             raise ValueError('profile: правило об отдельном товаре перенесите в сценарий кампании')
-    if not tracked:
+    # A description alone does not change a published manager. A pin is created
+    # only when publication actually writes a manager revision.
+    assisted = tracked and (current != profile or db.execute(
+        'SELECT 1 FROM dual_profile_pins WHERE owner=? AND manager=? AND revision=?',
+        (owner, mid, published['version'])).fetchone())
+    if not assisted:
         details['studio'] = details['full']
-    return dict(manager=details, campaign=dict(role=dialogue['role'], goal=dialogue['goal'],
-                script=dialogue['script'], **select_situations(dialogue, '')),
-                example=dict(goal=dialogue['goal'], **select_situations(dialogue, EXERCISES[0])))
+    campaign = _campaign_context(dialogue, assisted=assisted)
+    if assisted and campaign['losses']:
+        loss = campaign['losses'][0]
+        raise ValueError(f"dialogue.{loss['field']}: часть правила пропадёт в телефонном канале и браузерной "
+                         f"трубке. Исключите закрытые данные и сократите текст до {loss['limit']} символов.")
+    selected = (select_situations(dialogue, EXERCISES[0]) if assisted else
+                {kind: campaign[kind] for kind in SITUATIONS})
+    return dict(manager=details, campaign=campaign, example=dict(goal=campaign['goal'], **selected))
 
 
 def _state(service, mid, db, body=None):
@@ -279,8 +330,20 @@ def _published(db, owner, mid, manager):
                 profile=_trio(json.loads(row['profile']) if row else manager['profile']))
 
 
+def _exercise(phrase):
+    """Feed the regular local conversation owner one final in a new, empty training session."""
+    from .dual_dialogue import DualDialogue
+    plan = dict(schema=dict(fields=[]), card={}, questions=[], revision=1, card_version=0)
+    scope = dict(campaign='profile-preview', attempt=uuid4().hex, contact='training', profile=1, plan=1, card=0)
+    session = DualDialogue(plan, scope=scope)
+    session.final(phrase)
+    state = session.close()
+    return dict(stopped=state['stopped'], open=len(state['open']), facts=len(state['changes']),
+                callback=bool(state['card'].get('contact_at')))
+
+
 def _preview(studio, owner, before, after):
-    """Three identical independent inputs. Show raw local outputs, never a fallback line."""
+    """Three separate inputs plus a commercial boundary check, never fallback text."""
     if studio._llm is None:
         return dict(available=False, rows=[], message='Локальная Qwen не подключена. Текст можно проверить вручную.')
     schema = dict(type='object', additionalProperties=False, required=['text'], properties=dict(text=dict(type='string')))
@@ -296,12 +359,14 @@ def _preview(studio, owner, before, after):
         'без описания поведения и без объяснения правил. Вы сами позвонили абоненту, '
         'последнюю фразу сказал он. Не просите позвонить вам. Не предлагайте звонить, обращаться, искать или обсуждать что-либо ещё.')
     tasks = ('Собеседнику неудобно говорить. Только извинение за беспокойство и прощание, без объяснений.',
+             'Вы покупатель, собеседник продаёт вам товар. Одним коротким вопросом уточните у него условия цены. Не предлагайте выкуп и не спрашивайте о количестве.',
              'Собеседник отзывает согласие. Примите отказ, подтвердите прекращение звонков и попрощайтесь.',
              'Клиент просит о скидке. Только поясните, что вы не можете обещать скидку.')
     rows = []
-    for phrase, task in zip(EXERCISES, tasks):
+    for phrase, task in zip((*EXERCISES, DISCOUNT), tasks, strict=True):
         row = dict(input=phrase)
         for label, profile in [('before', before), ('after', after)]:
+            row['training'] = _exercise(phrase)
             try:
                 with studio._turn((owner, 'profile-preview', uuid4().hex)) as stop:
                     request = dict(instruction=instruction, менеджер=manager_context(profile), задача=task, абонент=phrase)
@@ -313,7 +378,7 @@ def _preview(studio, owner, before, after):
             except Exception:
                 row[label] = None
         rows.append(row)
-    return dict(available=True, model=studio._llm.capabilities()['model'], rows=rows)
+    return dict(available=True, model=studio._llm.capabilities()['model'], rows=rows[:3], extra=rows[3:])
 
 
 def _require(body, *keys):
@@ -359,6 +424,59 @@ def _payload(profile, inspection, selection, choices):
     return payload
 
 
+def _event(value):
+    if not isinstance(value, str) or not re.fullmatch('[a-f0-9]{32}', value):
+        raise ValueError('event: неверный идентификатор подготовки')
+    return value
+
+
+def _begin_generation(service, dual, mid, body, consent):
+    """Claim the newest user request before network I/O; retired UUIDs cannot take it back."""
+    from .api_campaigns import Conflict
+    from .dual import digest, encode
+    event = _event(body['event'])
+    who = service.owner, mid
+    with service.db(True) as db:
+        _state(service, mid, db, body)
+        opts = dual.options(OPERATION, db=db)
+        if not opts['enabled'] or opts['revision'] != consent['policy']:
+            raise Conflict('profile: разрешение изменилось')
+        if db.execute('SELECT 1 FROM dual_profile_generations WHERE owner=? AND manager=? AND event=?',
+                      (*who, event)).fetchone():
+            raise Conflict('profile: такое задание уже выполняется или завершено')
+        previous = db.execute("""SELECT form FROM dual_profile_generations
+                                 WHERE owner=? AND manager=? AND state='pending'""", who).fetchone()
+        address = dict(scope=dict(manager=mid, profile=body['version']), version=str(body['revision']),
+                       event=event, binding=dict(form=digest(consent['payload']), policy=consent['policy']))
+        db.execute("""UPDATE dual_profile_generations SET state='superseded',form=NULL
+                      WHERE owner=? AND manager=? AND state='pending'""", who)
+        db.execute("INSERT INTO dual_profile_generations VALUES (?,?,?,?,?,'pending')",
+                   (*who, event, encode(address), time() + opts['timeout']))
+        db.execute("UPDATE dual_profile_drafts SET proposal=NULL WHERE owner=? AND manager=?", who)
+    if previous:
+        dual.cancel(OPERATION, **json.loads(previous[0]))
+    return address
+
+
+def _generation_valid(service, mid, address):
+    # Dual may already own the write transaction. Do not call storage.connect,
+    # whose migration guard would itself attempt to acquire a write lock.
+    with closing(sqlite3.connect(Path(service.path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        return bool(db.execute("""SELECT 1 FROM dual_profile_generations g
+            JOIN dual_profile_drafts d ON (d.owner,d.manager)=(g.owner,g.manager)
+            JOIN manager_drafts m ON (m.owner_id,m.manager_id)=(g.owner,g.manager)
+            WHERE g.owner=? AND g.manager=? AND g.event=? AND g.state='pending'
+              AND g.deadline>? AND d.revision=? AND m.version=?""",
+            (service.owner, mid, address['event'], time(), int(address['version']),
+             address['scope']['profile'])).fetchone())
+
+
+def _finish_generation(db, owner, mid, event, state):
+    return db.execute("""UPDATE dual_profile_generations SET state=?,form=NULL
+                        WHERE owner=? AND manager=? AND event=? AND state='pending' AND deadline>?""",
+                      (state, owner, mid, event, time())).rowcount == 1
+
+
 def install_profile(app, service, studio, dual):
     from .api_campaigns import Conflict, version
 
@@ -385,7 +503,7 @@ def install_profile(app, service, studio, dual):
                 proposal = None
             return dict(version=manager['version'], revision=rev, description=description,
                         assessment=inspect_description(description), active=active, history=history,
-                        limits=LIMITS, context=_context(manager['profile']), proposal=proposal,
+                        limits=LIMITS, context=_context(manager['profile']), proposal=proposal, timeout=opts['timeout'],
                         enabled=opts['enabled'], shadow=opts['shadow'], llm=studio._llm is not None)
 
     @app.post(base + '/description')
@@ -427,28 +545,55 @@ def install_profile(app, service, studio, dual):
         _require(body, 'selection', 'choices')
         return prepare(mid, body)
 
+    @app.post(base + '/stop')
+    def stop(mid: str, body: dict):
+        owner_only()
+        _require(body, 'event')
+        event = _event(body['event'])
+        who = service.owner, mid, event
+        with service.db(True) as db:
+            manager, rev, description, proposal = _state(service, mid, db)
+            version(manager['version'], body['version'])
+            row = db.execute("""SELECT form FROM dual_profile_generations
+                                WHERE owner=? AND manager=? AND event=?""", who).fetchone()
+            if proposal and proposal['event'] == event:
+                _write(service, mid, db, manager, rev, description)
+            else:
+                version(rev, body['revision'])
+            # Stop may arrive before the first POST has acquired the write lock.
+            db.execute("""INSERT INTO dual_profile_generations VALUES (?,?,?,NULL,0,'cancelled')
+                          ON CONFLICT(owner,manager,event) DO UPDATE SET state='cancelled',form=NULL""", who)
+        if row and row[0]:
+            dual.cancel(OPERATION, **json.loads(row[0]))
+        return dict(cancelled=True)
+
     @app.post(base + '/generate')
     def generate(mid: str, body: dict):
         owner_only()
         _require(body, 'selection', 'choices', 'consent', 'event')
-        if not isinstance(body['event'], str) or not re.fullmatch('[a-f0-9]{32}', body['event']):
-            raise ValueError('event: неверный идентификатор подготовки')
+        started = monotonic()
+        _event(body['event'])
         confirmed = prepare(mid, body)
         if body['consent'] != confirmed:
             raise Conflict('description: состав отправляемых полей изменился')
         payload = confirmed['payload']
+        deadline = started + dual.options(OPERATION)['timeout']
+        address = _begin_generation(service, dual, mid, body, confirmed)
         try:
-            result = dual.request(OPERATION, scope={'manager': mid, 'profile': body['version']},
-                                  event=body['event'], version=str(body['revision']), payload=payload,
-                                  instruction=_PROMPT,
+            result = dual.request(OPERATION, **address, deadline=deadline, payload=payload, instruction=_PROMPT,
+                                  still_valid=lambda: _generation_valid(service, mid, address),
                                   validate=lambda result: validate_proposal(result, payload['description']))
         except ValueError as exc:
+            with service.db(True) as db:
+                if not _finish_generation(db, service.owner, mid, address['event'], 'failed'):
+                    raise Conflict('profile: запрос устарел или был отменён') from exc
             raise ValueError('profile: предложение недоступно. Проверьте разрешения и лимит. '
                              'Описание и профиль сохранены, можно повторить или настроить вручную.') from exc
         with service.db(True) as db:
             manager, rev, description, _ = _state(service, mid, db, body)
-            if not dual.current(OPERATION, '', confirmed['policy'], db=db):
-                raise Conflict('profile: разрешение изменилось')
+            if (not dual.current(OPERATION, '', confirmed['policy'], db=db) or monotonic() >= deadline
+                    or not _finish_generation(db, service.owner, mid, address['event'], 'done')):
+                raise Conflict('profile: запрос устарел, был отменён или разрешение изменилось')
             keep = dual.options(OPERATION, db=db)['retention_hours']
             proposal = dict(event=body['event'], policy=confirmed['policy'], result=result,
                             expires=time() + keep * 3600,

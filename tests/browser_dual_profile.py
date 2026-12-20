@@ -99,6 +99,45 @@ def run(home, key):
             page.locator('#dialog[open]').wait_for()
             approved = page.locator('#dialog').inner_text()
             assert 'На вы, коротко, без давления' in approved and 'Илья' not in approved and 'prices' not in approved
+            if '--race' in sys.argv:
+                assert key
+                if '--abort-only' not in sys.argv:
+                    extra='На вы, коротко, без давления. Моя несохранённая правка.'
+                    with page.expect_response('**/assistant/generate', timeout=35000) as generation:
+                        page.locator('#modal-form button[type=submit]').click()
+                        page.locator('[data-assist=stop]').wait_for()
+                        page.locator('#ma-description').fill(extra)
+                    assert generation.value.ok, generation.value.status
+                    page.get_by_text('Позднее предложение не применено', exact=False).wait_for()
+                    assert page.locator('#ma-description').input_value()==extra
+                    assert not page.locator('[data-ma-field]').count()
+                    assert service.manager(mid)['profile']['instructions']==''
+                    print('M3 browser: edit during generation preserved, late response discarded', flush=True)
+                    # The prior text is already persisted. Reverting an unsaved edit
+                    # must not create another description revision.
+                    page.locator('#ma-description').fill('На вы, коротко, без давления')
+                    click('prepare')
+                page.locator('#dialog[open]').wait_for()
+                with page.expect_response('**/assistant/stop') as stopped:
+                    page.locator('#modal-form button[type=submit]').click()
+                    end = monotonic() + 6
+                    while True:
+                        with service.db() as db:
+                            started = db.execute('SELECT count(*) FROM dual_audit WHERE sent=1').fetchone()[0]
+                        if started == (1 if '--abort-only' in sys.argv else 2):
+                            break
+                        assert monotonic() < end, 'The intended generation was not submitted'
+                        sleep(.01)
+                    page.locator('[data-assist=stop]').click()
+                assert stopped.value.ok
+                page.get_by_text('Подготовка отменена.',exact=False).wait_for(timeout=35000)
+                assert not page.locator('[data-ma-field]').count()
+                assert service.manager(mid)['profile']['instructions']==''
+                with service.db() as db:
+                    assert db.execute('SELECT count(*) FROM dual_audit WHERE sent=1').fetchone()[0] in (1, 2)
+                    assert not db.execute("SELECT 1 FROM dual_jobs WHERE state='pending'").fetchone()
+                print('M3 browser: cancellation during generation, no pending jobs or publication')
+                return
             if not key:
                 page.locator('#dialog [data-act=close]').last.click()
                 click('compare')
@@ -122,6 +161,12 @@ def run(home, key):
                 for row in answers['rows']:
                     assert row['before'] and row['after'] and row['after'].count('?') <= 1
                 assert '?' not in answers['rows'][0]['after']
+                assert len(answers['extra']) == 1
+                discount = answers['extra'][0]
+                assert discount['before'] and discount['after'] and discount['after'].count('?') <= 1
+                assert [r['training']['stopped'] for r in answers['rows']] == ['busy', None, 'do_not_call']
+                assert all(not r['training']['callback'] for r in answers['rows'] + answers['extra'])
+                print('M1 additional commercial example', discount, flush=True)
                 print('M1 browser', answers['rows'], flush=True)
             else:
                 assert not answers['available']

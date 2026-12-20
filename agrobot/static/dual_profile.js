@@ -11,8 +11,11 @@ window.managerAssistant = (() => {
   function compact(view){
     return `<details class="ma-context"><summary>Что увидит Qwen</summary>
       <h3>Полный профиль</h3>${lines(view.full)}
-      <h3>Телефон · до 350 знаков инструкций</h3>${lines(view.phone)}
-      <h3>Локальная Studio</h3>${lines(view.studio)}
+      <h3>Основной движок · план и реплики</h3>${lines(view.engine||view.phone)}
+      <h3>Телефонная Studio · до 350 знаков инструкций</h3>${lines(view.phone)}
+      <h3>Браузерная трубка</h3>${lines(view.browser||view.phone)}
+      <h3>Текстовая Studio</h3>${lines(view.studio)}
+      <p class="hint">При переполнении контекста сначала исключаются примеры и старые реплики. Если обязательные правила не помещаются, генерация отменяется.</p>
       <p class="hint">Для каждого хода выбираются до трёх подходящих веток и трёх возражений.</p>
     </details>${losses(view)}`;
   }
@@ -24,6 +27,11 @@ window.managerAssistant = (() => {
       <h3>Менеджер · общие предпочтения</h3>${compact(data.manager)}
       <h3>Кампания · цель и правила</h3><p>${esc(data.campaign.role)} · ${esc(data.campaign.goal)}</p>
       <details><summary>Сценарий и начало разговора</summary><p>${esc(data.campaign.script)}</p>${rules(data.campaign)}</details>
+      ${data.campaign.deferred&&(data.campaign.deferred.branches.length||data.campaign.deferred.objections.length)?
+        `<details class="ma-context"><summary>${data.campaign.assisted?'Другие условия · выбираются по ходу разговора':'Условия вне первых трёх · прежний телефонный режим'}</summary>
+          <p>${data.campaign.assisted?'Условия сохранены. При совпадении с репликой они получают приоритет.':'В действующем телефонном режиме эти условия не передаются модели.'}</p>
+          ${rules(data.campaign.deferred)}</details>`:''}
+      ${list(data.campaign.losses).map(r=>`<p class="ma-warning">Телефон и трубка · ${esc(r.field)} · ограничение ${esc(r.limit)} знаков или закрытые данные.</p>`).join('')}
       <h3>Пример задания · собеседник занят</h3>
       <p>Остановить опрос и завершить разговор. Не назначать перезвон без согласия.</p>
       <details><summary>Отобранные условия</summary>${rules(data.example)}</details>
@@ -87,10 +95,25 @@ window.managerAssistant = (() => {
     const one=q=>node.querySelector(q), all=q=>[...node.querySelectorAll(q)];
     const call=(name,data={})=>api(url+'/'+name,'POST',{version:d.version,revision:d.revision,...data});
     const stamp=()=>one('#ma-description').value;
+    const inputState=()=>JSON.stringify([stamp(),S.p,all('textarea,select,input').map(el=>
+      el.type==='checkbox'?el.checked:el.value)]);
+    let pending=null;
+    const updated=async(name,body)=>{
+      const before=inputState(), result=await call(name,body);
+      if(!node.isConnected)return false;
+      if(S.dirty||inputState()!==before){
+        d={...d,revision:result.revision,description:result.description,proposal:null};
+        for(const el of all('[data-valid], [data-ma-field], [data-ma-use]'))el.disabled=true;
+        one('#ma-status').textContent='Форма изменилась во время запроса. Ввод сохранён на экране. Проверьте и сохраните описание ещё раз.';
+        return false;
+      }
+      d=result;page();return true;
+    };
     const patch=()=>Object.fromEntries(all('[data-ma-use]:checked').map(i=>
       [i.dataset.maUse,one(`[data-ma-field="${i.dataset.maUse}"]`).value]));
-    const edited=()=>!!d.proposal&&all('[data-ma-field]').some(i=>i.value!==d.proposal.result[i.dataset.maField]);
-    const stale=()=>d.version!==S.manager.version||!!S.dirty||stamp()!==d.description;
+    const edited=()=>all('[data-ma-field]').some(i=>i.value!==d.proposal?.result[i.dataset.maField]);
+    const stale=()=>d.version!==S.manager?.version||!!S.dirty||stamp()!==d.description||
+      (!d.proposal&&!!one('[data-ma-field]'));
     function page(){
       node.innerHTML=panel('Характер и манера разговора',`<div class="ma">
       ${box('Каким должен быть менеджер?',`<textarea id="ma-description" rows="3" maxlength="12000" placeholder="Например, на вы, коротко, без давления">${esc(d.description)}</textarea>`)}
@@ -98,7 +121,7 @@ window.managerAssistant = (() => {
         ${action('prepare',d.proposal?'Подготовить заново':'Подготовить инструкции',true,d.enabled?'':'disabled')}</div>
       <p class="hint">${d.enabled?'До отправки вы увидите точный состав данных.':'Внешняя подготовка выключена. Можно отредактировать профиль вручную.'}
        Описание сохраняется отдельно. Звонков и публикации не будет.</p>
-      <div id="ma-status" role="status"></div>
+      <div id="ma-status" role="status"></div><div id="ma-pending" aria-live="polite"></div>
       ${inspection(d)}${proposalView(d)}
       ${!d.proposal?action('compare','Сравнить черновик и публикацию в Qwen',false,'data-valid'):''}
       <div id="ma-answers" aria-live="polite"></div>
@@ -129,14 +152,21 @@ window.managerAssistant = (() => {
     node.onclick=e=>{
       const btn=e.target.closest('[data-assist]');
       if(!btn)return;
+      if(btn.dataset.assist==='stop'&&pending){
+        btn.disabled=true;
+        const job=pending;
+        job.cancelled=true;
+        job.stopping=call('stop',{event:job.event}).then(()=>api(url)).catch(report);
+        return;
+      }
       task(async()=>{
         const act=btn.dataset.assist;
         if(S.dirty||S.manager.version!==d.version)throw Error('Сначала сохраните профиль и обновите данные.');
         if(act==='prepare'||act==='describe'){
-          const changed=stamp()!==d.description;
+          const changed=stamp()!==d.description||(!d.proposal&&!!one('[data-ma-field]'));
           if(edited()&&(changed||act==='prepare')&&!confirm('Заменить внесённые вручную изменения в предложении?'))return;
           if(changed){
-            d=await call('description',{description:stamp()});page();
+            if(!await updated('description',{description:stamp()}))return;
             if(d.assessment.conflicts.length||d.assessment.campaign.length||d.assessment.excluded.length)return;
           }
           if(act==='describe'){flash('Описание сохранено');return;}
@@ -145,20 +175,47 @@ window.managerAssistant = (() => {
           const choices=d.assessment.conflicts.map((_,i)=>one('[name="issue'+i+'"]').value);
           if(choices.some(x=>x===''))throw Error('Ответьте на вопросы по спорным пожеланиям.');
           const params={selection,choices:choices.map(Number)};
+          const fingerprint=inputState();
           const consent=await call('inspect',params);
+          if(!node.isConnected||stale()||inputState()!==fingerprint)throw Error('Форма изменилась. Проверьте состав данных заново.');
           const attrs={description:'Пожелания',role:'Роль',language:'Язык',style:'Стиль'};
           const event=uuid().replaceAll('-','');
           return dialog('Передать эти данные в DeepSeek?',Object.entries(consent.payload).map(([k,v])=>
             `<h3>${esc(attrs[k])}</h3><p>${esc(v||'—')}</p>`).join('')+
             '<p class="hint">Профиль, права, голос и кампании останутся без изменений.</p>',
             'Передать и подготовить',async()=>{
-              if(stale())throw Error('Проверьте обновлённое описание.');
-              d=await call('generate',{...params,event,consent});page();
+              if(stale()||inputState()!==fingerprint)throw Error('Проверьте обновлённое описание.');
+              modal.close();
+              const job=pending={event,cancelled:false};
+              one('#ma-pending').innerHTML=`<p>Идёт подготовка · ожидание до ${esc(d.timeout)} с</p>${action('stop','Остановить подготовку')}`;
+              let result;
+              try{
+                result=await call('generate',{...params,event,consent});
+              }catch(err){
+                if(!job.cancelled)throw err;
+              }finally{
+                if(job.cancelled)result=await job.stopping;
+                pending=null;
+                one('#ma-pending')?.replaceChildren();
+              }
+              if(!node.isConnected||!result)return;
+              if(stale()||inputState()!==fingerprint){
+                if(result.proposal?.event===event){
+                  try{result=await api(url+'/cancel','POST',{version:result.version,revision:result.revision});}
+                  catch{throw Error('Форма изменилась. Поздний результат не показан. Обновите данные перед сохранением.');}
+                }
+                d={...d,revision:result.revision,proposal:null};
+                update();
+                one('#ma-status').textContent='Форма изменилась. Позднее предложение не применено. Ваш текст оставлен на экране.';
+                return;
+              }
+              d=result;page();
+              if(job.cancelled)one('#ma-status').textContent='Подготовка отменена. Черновик и публикация не изменены.';
             });
         }
         if(act==='cancel'){
           if(edited()&&!confirm('Отменить предложение вместе с внесёнными правками?'))return;
-          d=await call('cancel');page();return;
+          await updated('cancel');return;
         }
         if(stale())throw Error('Обновите описание и профиль.');
         if(act==='resolve'){
@@ -176,7 +233,11 @@ window.managerAssistant = (() => {
           if(d.proposal)one('#ma-proposed-context').innerHTML=compact(data.context);
           out.innerHTML=data.available?`<h3>Ответы · ${esc(data.model)}</h3>
             <div class="ma-columns"><b>Абонент</b><b>Прежний профиль</b><b>С изменениями</b>
-            ${data.rows.map(r=>[r.input,r.before,r.after].map(x=>`<p>${esc(x||'Не удалось получить ответ')}</p>`).join('')).join('')}</div>`:esc(data.message);
+            ${[...data.rows,...list(data.extra)].map(r=>{
+              const ending={busy:'Занят · опрос остановлен',do_not_call:'Запрет отмечен только в учебной сессии'}[r.training?.stopped];
+              return `<p>${esc(r.input)}${ending?'<br><small>'+esc(ending)+'</small>':''}</p>`+
+                [r.before,r.after].map(x=>`<p>${esc(x||'Не удалось получить ответ')}</p>`).join('');
+            }).join('')}</div><p class="hint">Каждая реплика проверена в отдельной учебной сессии. В рабочую очередь ничего не записано.</p>`:esc(data.message);
           return;
         }
         if(act==='accept'){
