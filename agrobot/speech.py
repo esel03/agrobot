@@ -354,9 +354,12 @@ class SpeechSession:
     def _boundary_ready(self):
         if self._ended:
             return not self._tail
+        if self.live_prefix is not None:
+            pending = not self._vad_idle.is_set() or bool(self._pipe.stats().rx.queued_frames)
+            return self.live_prefix.ready(self, pending)
         return (self._turn.quiet_ms >= self._pause_ms
                 and not self._pipe.stats().rx.queued_frames
-                and (self.live_prefix is not None or self._stt.ready))
+                and self._stt.ready)
 
     def _revision(self, data, now, out):
         if not self._local(data):

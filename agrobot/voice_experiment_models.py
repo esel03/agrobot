@@ -166,14 +166,22 @@ class WhisperPrefixes:
 
     def decode_pcm(self, pcm, *, vocabulary=None):
         """Decode one immutable window without touching per-turn state."""
+        return self.decode_window(pcm,vocabulary=vocabulary)[0]
+
+    def decode_window(self, pcm, *, vocabulary=None):
+        """Return text and a conservative acoustic score for endpointing only."""
+        from math import exp
         import numpy as np
         samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768
         segments, _ = self._model.transcribe(samples, language='ru', temperature=0.0,
                                               initial_prompt=vocabulary,
                                               beam_size=3, without_timestamps=True,
                                               condition_on_previous_text=False)
-        return ' '.join(s.text.strip() for s in segments
-                        if s.no_speech_prob < .5 and s.avg_logprob > -1).strip()
+        parts = list(segments)
+        kept = [s for s in parts if s.no_speech_prob < .5 and s.avg_logprob > -1]
+        confidence = min((min(1.,exp(min(0.,s.avg_logprob))) * (1.-s.no_speech_prob)
+                          for s in kept),default=0.) if len(kept)==len(parts) else 0.
+        return ' '.join(s.text.strip() for s in kept).strip(), float(confidence)
 
     def feed(self, pcm):
         decode_frame(pcm, SLIN16)
