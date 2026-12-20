@@ -432,7 +432,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     app.state.dual = dual
     install_profile(app, service, studio, dual)
     from .dual_web import install_dual
-    install_dual(app, service, dual)
+    install_dual(app, service, dual, executor=executor)
     from .speed_settings import install_speed
     app.state.speed_capabilities = {
         'studio': studio.speed_capabilities, 'browser': studio.speed_capabilities,

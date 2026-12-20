@@ -79,7 +79,18 @@ def _validate_blocks(blocks, profile):
         raise ValueError(f'funnel: {exc}') from exc
     if any(k in dialogue for k in ('plan_purpose', 'confirmation_groups', 'optional_questions')):
         from .plan_rules import plan_rules
-        plan_rules(blocks)
+        rules = plan_rules(blocks)
+        # A new item needs its identifying question before any required
+        # column can be addressed. Enforce this on edits, not on old reads.
+        conditional = {q['path'] for q in rules['optional_questions']}
+        for table in blocks['schema']['fields']:
+            if table['type'] != 'array<object>' or not conditional:
+                continue
+            columns = [f for f in table['fields'] if f.get('ask_in_call')]
+            label = next((f for f in columns if f['type'] == 'string'), None)
+            if (label and table['key'] + '.' + label['key'] in conditional
+                    and any(f.get('required_for_completion') for f in columns)):
+                raise ValueError('dialogue.optional_questions: оставьте название позиции в основном плане')
     tools = blocks['actions'].get('tools')
     validate_tools(tools)
     for tool in tools:

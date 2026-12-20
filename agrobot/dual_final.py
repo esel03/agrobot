@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .dual import DualError, digest, encode
-from .dual_quotes import normalized, split_quantity, source, words, _COMMAND, _CORRECTION, _YES, _UNCERTAIN
+from .dual_quotes import (normalized, quoted_values, split_quantity, source, terms, words,
+                          _COMMAND, _CORRECTION, _YES, _UNCERTAIN)
 from .field_values import needs_spoken
 from .schema import validate_card, _valid_scalar
 from .storage import begin_write
@@ -245,6 +246,20 @@ def _addressed(snapshot, turn, path, item):
     return sum(d.get('response_id') == done['response_id'] for d in snapshot['deliveries']) == 2
 
 
+def _supported_quote(spec, turn, proof, value):
+    """Keep the original context, including a negation just outside the quote."""
+    text, quote = turn['text'], proof['quote']
+    start = proof['start'] + len(quote) - len(quote.lstrip())
+    literal = quote.strip().rstrip('.!')
+    if not literal or not any(a == start for a, _, _ in terms(text, [literal])):
+        return False
+    if spec['type'] == 'enum':
+        matches = list(quoted_values(spec, text))
+        return (any((a, b) == (start, start + len(literal)) for a, b, _ in matches)
+                and all(_same(v, value) for _, _, v in matches))
+    return True
+
+
 def _decisions(result, ids, fragments, snapshot):
     proposed = result['decisions']
     if type(proposed) is not list or len(proposed) > len(ids):
@@ -290,19 +305,27 @@ def _decisions(result, ids, fragments, snapshot):
             note['verdict'] = 'ambiguous'
             continue
         start = turn['text'].index(quote)
-        note.update(value=value, unit=spec.get('unit'), source=source(turn, start, start+len(quote)),
+        proof = source(turn, start, start+len(quote))
+        if not _supported_quote(spec, turn, proof, value):
+            continue
+        note.update(value=value, unit=spec.get('unit'), source=proof,
                     verdict='unconfirmed' if needs_spoken(spec) else 'found')
     if seen != set(ids):
         raise ValueError('incomplete coverage')
     return dict(decisions=notes)
 
 
+def _required(opts):
+    # Revoking permission to send does not waive a mandatory review.
+    return bool(opts.get('required') and not opts.get('shadow'))
+
+
 def _review(dual, scope, snapshot, event, salt):
     opts = dual.options('call_review', scope['campaign']) if dual else {}
-    outcome = dict(state='local', partial=True, revision=opts.get('revision'), required=False, decisions=[])
+    outcome = dict(state='local', partial=True, revision=opts.get('revision'), required=_required(opts), decisions=[])
     if not opts.get('enabled'):
         return outcome
-    outcome.update(required=opts['required'] and not opts['shadow'], shadow=opts['shadow'])
+    outcome['shadow'] = opts['shadow']
     try:
         payload, ids, turns = _project(snapshot, opts, salt)
         if not ids or not turns:
@@ -311,10 +334,12 @@ def _review(dual, scope, snapshot, event, salt):
         outcome['coverage'] = dict(included=len(turns), total=len(snapshot['turns']),
                                    first=min(t['number'] for t in turns.values()),
                                    last=max(t['number'] for t in turns.values()))
+        # A complete ASR record can still have a truncated or filtered projection.
+        evidence = dict(snapshot, partial=payload['partial'])
         data = dual.request('call_review', scope=scope, event=event, version=digest(snapshot),
                             payload=payload, instruction=_INSTRUCTION,
                             binding=dict(packet=event, snapshot=salt),
-                            validate=lambda result: _decisions(result, ids, turns, snapshot))
+                            validate=lambda result: _decisions(result, ids, turns, evidence))
         if not dual.current('call_review', scope['campaign'], opts['revision']):
             raise DualError('revoked')
         outcome.update(state='shadow' if opts['shadow'] else 'checked', decisions=data['decisions'])
@@ -328,15 +353,25 @@ def _summarize(snapshot, review, *, current=None, projection=None, owner=None, a
     card = deepcopy(snapshot['initial_card']) if projection is None else projection['card']
     base = snapshot['initial_card']
     notes = list(snapshot['review'])
+    specs = dict(_specs(snapshot['schema']))
     if review['state'] == 'checked':
+        turns = _index(snapshot)
         for note in review['decisions']:
             path, item = note['field'], note['item_id']
             if note['verdict'] == 'found':
+                # Cached decisions from earlier versions can bypass the validator.
+                try:
+                    proof = note['source']
+                    valid = _supported_quote(specs[path], _quote(turns, proof), proof, note['value'])
+                except (KeyError, TypeError, ValueError):
+                    valid = False
+                if not valid or review['partial'] or snapshot.get('partial') or snapshot.get('source_gap'):
+                    notes.append(dict(field=path, item_id=item, reason='unproven'))
+                    continue
                 rows.append(dict(note, decision='verified', previous=None, table_id=path.rpartition('.')[0] or None,
                                  confirmation=None, status='recovered', version=0))
             elif note['verdict'] in ('unconfirmed', 'conflict', 'ambiguous', 'unproven'):
                 notes.append(dict(field=path, item_id=item, reason=note['verdict']))
-    specs = dict(_specs(snapshot['schema']))
     labels = {}
     for path, spec in specs.items():
         if '.' in path and spec['type'] == 'string':
@@ -534,7 +569,7 @@ def prepare(db, actor, packet, dual):
     result = _snapshot(db, row)
     opts = dual.options('call_review', row['campaign_id'])
     if not result:
-        if opts['enabled'] and opts['required'] and not opts['shadow']:
+        if _required(opts):
             return dict(missing=True, operation=dual, packet=packet['event_id'])
         return None
     scope, snapshot, checksum = result

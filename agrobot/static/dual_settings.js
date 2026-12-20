@@ -15,7 +15,13 @@ window.dualSettings = (() => {
     deadline:'Срок истёк',budget:'Исчерпан лимит',sent:'Отправлено',done:'Готово',expired:'Срок истёк',
     cached:'Сохранённый результат',pending:'Ожидание',export_denied:'Передача запрещена',late:'Ответ опоздал',
     accept:'Согласен с предложением',keep:'Оставить действующее',review:'Для дальнейшего разбора',
-    agree:'Согласуется',found:'Найден пропуск',missing:'Нет ответа'};
+    agree:'Согласуется',found:'Найден пропуск',missing:'Нет ответа',
+    incomplete_profile:'Подготовка профиля недоступна без разрешения на роль, стиль, язык и описание.',
+    not_published:'У кампании нет опубликованной версии.',
+    missing_text:'Передача текста реплик запрещена. Сверка реплик пропускается.',
+    hidden_fields:'Часть полей опроса скрыта. Для этой операции провайдер не получит ни одной реплики.',
+    manual_if_unavailable:'Итоговая сверка обязательна. Если она недоступна, нужен ручной разбор.',
+    mandatory_plan_disabled:'Индивидуальный план обязателен. Без него автоматический набор заблокирован.'};
   const fields={description:'Описание',role:'Роль',style:'Стиль',language:'Язык',text:'Фрагменты реплик',
     instructions:'Инструкции',stage:'Этап воронки',goal:'Цель',purpose:'Задача звонка'};
   const caption=v=>Object.hasOwn(meanings,v)?meanings[v]:word(v??'—');
@@ -32,7 +38,7 @@ window.dualSettings = (() => {
     if(c.template==='agro')options.push(['repeat','Повторный звонок · уточнить цену пшеницы'],
       ['vat','Повторный звонок · уточнить НДС для ячменя']);
     return `<div class="ds-example">${select('Сценарий проверки','dual_example',options,value)}
-      <p class="hint">Учебные примеры используют вымышленные значения без записи в очередь. Прайс и склад доступны только в обычном разговоре.</p></div>`;
+      <p class="hint">Для индивидуального плана выберите учебную карточку. Учебные примеры используют вымышленные значения без записи в очередь. Прайс и склад доступны только в обычном разговоре.</p></div>`;
   };
   function bindExample(form){
     const select=form?.elements.namedItem('dual_example');
@@ -93,13 +99,31 @@ window.dualSettings = (() => {
     dialog('Учебный отчёт','<p class="hint">Пробный звонок. Рабочие карточки и очередь не изменялись.</p>'+
       renderReport(report),null,null,'dual-sheet');
   }
+  function diagnostics(info){
+    if(!info)return '';
+    const transport={
+      unconfigured:'Внешний провайдер не подключён.',
+      missing_socket:'Сокет провайдера недоступен.',
+      isolated:'Используется изолированный обработчик.',
+      configured:'Подключение настроено. Доступность провайдера здесь не проверяется.'
+    };
+    const notes=[transport[info.transport],
+      info.executor?'Исполнитель очереди настроен. Готовность линии проверяется отдельно.':'Исполнитель автоматического обзвона отключён.'];
+    if(info.optional_questions===0)notes.push('Условные вопросы не опубликованы. Модель может менять приоритет открытых вопросов.');
+    else if(info.optional_questions>0)notes.push('Опубликовано условных вопросов — '+info.optional_questions+'.');
+    return '<div class="ds-report"><strong>Конфигурация этого процесса</strong><p>'+
+      notes.filter(Boolean).map(esc).join(' ')+'</p><p class="hint">Переключатели показывают разрешения. Фактические отправки отражены в журнале.</p></div>';
+  }
   function access(data){
     return `<p class="hint">Профиль настраивается для всего рабочего пространства. Остальные разрешения действуют только для «${esc(S.c.name)}». Изменения доступа вступают в силу сразу.</p>
+      ${diagnostics(data.diagnostics)}
       <div class="ds-grid">${Object.entries(ops).map(([key,title])=>{
         const cfg=data.operations[key];
         if(!cfg?.available)return `<section class="ds-op"><h3>${esc(title)}</h3><p class="muted">Только локально. Внешний доступ закрыт на сервере.</p></section>`;
+        const warnings=list(data.diagnostics?.warnings?.[key]);
         return `<section class="ds-op" data-dual-op="${esc(key)}">
-          <div class="between"><h3>${esc(title)}</h3>${pill(cfg.enabled?'Включено':'Выключено',cfg.enabled?'green':'')}</div>
+          <div class="between"><h3>${esc(title)}</h3>${pill(cfg.enabled?'Включено':'Выключено',cfg.enabled&&!warnings.length?'green':'')}</div>
+          ${warnings.map(reason=>`<p class="ds-warning">${esc(caption(reason))}</p>`).join('')}
           <p>DeepSeek · ${cfg.mode==='CLOUD_SYNTHETIC'?'Учебные данные':'Разрешённые данные'}</p>
           <p class="hint">${cfg.shadow?'Только сравнение · ':cfg.required?'Обязательно · ':''}${esc(cfg.timeout)} с на запрос · до ${esc(cfg.limit)} запросов в сутки · хранение ${esc(cfg.retention_hours)} ч</p>
           <details><summary>Разрешённые поля · ${cfg.fields.length} из ${cfg.permitted.length}</summary>

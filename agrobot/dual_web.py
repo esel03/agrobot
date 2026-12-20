@@ -1,26 +1,70 @@
 """Owner-only access to the second circuit. No provider credential is served or accepted."""
 from contextlib import closing
 import json
+from pathlib import Path
 from time import time
+from . import publication
 from .api_campaigns import Conflict
 from .dual import TIMEOUT, _access
+from .dual_dialogue import _specs
+from .dual_profile import PROFILE_INPUT
 from .storage import begin_write
 
 
-def install_dual(app, service, dual):
+def _diagnostics(dual, executor, published, operations):
+    """Local configuration only. No provider probe, credentials or card values."""
+    transport = 'unconfigured'
+    if dual._broker is not None:
+        try:
+            transport = 'configured' if Path(dual._broker).is_socket() else 'missing_socket'
+        except (OSError, ValueError, TypeError):
+            transport = 'missing_socket'
+    elif dual._transport is not None:
+        transport = 'isolated'
+    elif dual._key:
+        transport = 'configured'
+    blocks = published['blocks'] if published else None
+    fields = {path for path, _ in _specs(blocks['schema'])} if blocks else set()
+    warnings = {}
+    for name, config in operations.items():
+        reasons = []
+        if config['enabled']:
+            allowed = set(config['fields'])
+            if name == 'profile_draft':
+                if not PROFILE_INPUT <= allowed:
+                    reasons.append('incomplete_profile')
+            elif not blocks:
+                reasons.append('not_published')
+            elif name in ('turn_review', 'call_review'):
+                if 'text' not in allowed:
+                    reasons.append('missing_text')
+                if fields - allowed:
+                    reasons.append('hidden_fields')
+        if name == 'call_review' and config['required'] and not config['shadow'] and (
+                not config['enabled'] or reasons or transport in ('unconfigured', 'missing_socket')):
+            reasons.append('manual_if_unavailable')
+        if name == 'call_plan' and config['required'] and not config['shadow'] and not config['enabled']:
+            reasons.append('mandatory_plan_disabled')
+        warnings[name] = reasons
+    return dict(transport=transport, executor=bool(executor is not None and executor._enabled),
+                optional_questions=len(blocks['dialogue'].get('optional_questions', ())) if blocks else None,
+                warnings=warnings)
+
+
+def install_dual(app, service, dual, *, executor=None):
     base = '/api/campaigns/{cid}/dual'
 
-    def owner(cid):
+    def owner(cid, db=None):
         if getattr(app.state, 'public_demo', False) or service.owner != dual.owner:
             raise PermissionError
-        service.campaign(cid)
+        return service.campaign(cid, db)
 
     @app.get(base)
     def overview(cid: str):
-        owner(cid)
         operations = {}
-        with closing(dual.connect()) as db:
-            db.execute('BEGIN')
+        with service.db() as db:
+            campaign = owner(cid, db)
+            published = publication.current_view(db, service.owner, cid) if campaign['published_version'] else None
             for name in TIMEOUT:
                 scope = '' if name == 'profile_draft' else cid
                 current = dual.options(name, scope, db=db)
@@ -36,7 +80,8 @@ def install_dual(app, service, dual):
                 '''SELECT purpose,stamp,state,sent,duration_ms,usage FROM dual_audit WHERE owner=?
                    AND (campaign=? OR (campaign='' AND purpose='profile_draft')) ORDER BY id DESC LIMIT 60''',
                 (dual.owner, cid))]
-        return dict(operations=operations, reports=reports, audit=audit)
+        return dict(operations=operations, reports=reports, audit=audit,
+                    diagnostics=_diagnostics(dual, executor, published, operations))
 
     @app.post(base)
     def access(cid: str, body: dict):

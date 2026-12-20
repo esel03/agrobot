@@ -107,6 +107,13 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
     conflicts = {c['path'] for c in stored.get('conflicts', [])}
     prior = {(q.get('table_key'), q.get('item_id'), q.get('field'))
              for q in stored.get('questions', []) if q.get('status') in ('planned', 'aborted', 'delivery_unknown')}
+    # Как в DualDialogue._add_item, новую строку можно начать только с
+    # первого разрешённого строкового поля, даже если цена идёт раньше.
+    labels = {}
+    for path, field in fields.items():
+        table = path.rpartition('.')[0]
+        if table and field.get('ask_in_call') and field['type'] == 'string':
+            labels.setdefault(table, path)
     waiting_tables = set()
     for path, field in fields.items():
         table, _, key = path.rpartition('.')
@@ -130,7 +137,8 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
             if path in optional:
                 skipped.append(dict(path=path, item_id=item, reason='conditional'))
                 continue
-            if not field.get('ask_in_call') or table in waiting_tables:
+            if (not field.get('ask_in_call') or table in waiting_tables
+                    or table and not item and labels.get(table, path) != path):
                 skipped.append(dict(path=path, item_id=item,
                                     reason='not_permitted' if not field.get('ask_in_call') else 'await_item'))
                 continue
@@ -182,9 +190,19 @@ def _finished(mapping):
     if mapping.get('purpose_kind') == 'agreed':
         return not mapping.get('agreed_contact')
     questions = mapping['questions']
-    return not questions or (not any(q['required'] for q in questions)
-                             and any(f.get('required_for_completion') for f in dialog_plan._fields(
-                                 {'blocks': {'schema': mapping['schema']}}).values()))
+    if not questions:
+        return True
+    if any(q['required'] for q in questions):
+        return False
+    fields = dialog_plan._fields({'blocks': {'schema': mapping['schema']}})
+    required = {path for path, field in fields.items() if field.get('required_for_completion')}
+    # Название позиции может быть необязательным, но ответ открывает
+    # обязательные вопросы этой строки. Не учитываем запреты и ручную проверку.
+    starters = {q['path'].rpartition('.')[0] for q in questions
+                if q['item_id'] is None and '.' in q['path'] and fields[q['path']]['type'] == 'string'}
+    return bool(required) and not any(
+        entry['reason'] == 'await_item' and entry['path'] in required
+        and entry['path'].rpartition('.')[0] in starters for entry in mapping['skipped'])
 
 
 def _private_values(snapshot, stored):
@@ -407,12 +425,18 @@ def session_map(plan, *, who=None):
     if not plan or 'individual' not in plan:
         return None
     mapping = plan['individual']
-    if (who is not None and (not isinstance(mapping, dict) or mapping.get('binding') != _binding(
-            mapping, who.snapshot_id, who.contact_id, who.reservation_id, who.plan_version))):
+    if who is None:
+        return deepcopy(mapping)
+    if (not isinstance(mapping, dict)
+            or any(not dialog_plan._version(mapping.get(key)) or mapping[key] != getattr(who, key)
+                   for key in ('manager_version', 'config_version', 'revision'))
+            or mapping.get('binding') != _binding(
+                mapping, who.snapshot_id, who.contact_id, who.reservation_id, who.plan_version)):
         raise ValueError('Карта не соответствует линии')
-    if who is not None and 'request_binding' in mapping:
+    if 'request_binding' in mapping:
         context = mapping['request_binding']
-        if (context.get('run_id') != who.run_id or context.get('revision') != who.revision
+        if (not isinstance(context, dict) or context.get('run_id') != who.run_id
+                or context.get('revision') != who.revision
                 or context.get('claim_version') != who.claim_version
                 or context.get('admission_version') != who.reservation_version
                 or context.get('manager') != who.manager_id or context.get('publication') != who.config_version):
@@ -516,9 +540,14 @@ def current(db, job, scope, snapshot, now, *, mapping=None, dual=None):
             if (type(mapping) is not dict or mapping.get('binding') != _binding(
                     mapping, snapshot['snapshot_id'], job['contact_id'], job['reservation_id'], job['plan_version'])):
                 return 'plan_version'
+            latest = db.execute(
+                'SELECT max(revision) FROM dialog_plan_checked WHERE run=? AND job_id=? AND admission_version=?',
+                (job['run'], job['job_id'], job['reservation_generation'])).fetchone()[0]
+            if not dialog_plan._version(mapping.get('revision')) or mapping['revision'] != latest:
+                return 'plan_version'
             if 'request_binding' in mapping:
                 bound = mapping['request_binding']
-                expected = dict(_request_info(snapshot, stored, mapping['revision']), run_id=scope['run_id'],
+                expected = dict(_request_info(snapshot, stored, latest), run_id=scope['run_id'],
                                 job_id=job['job_id'], plan_version=job['plan_version'],
                                 reservation_id=job['reservation_id'], claim_version=job['reservation_claim'],
                                 admission_version=job['reservation_generation'])
@@ -581,6 +610,9 @@ def training_map(service, cid, config_version, example, *, dual=None, session_id
     stored = deepcopy(example) if isinstance(example, dict) else training_example(example or 'empty')
     local = build_map(view, stored)
     if _finished(local):
+        # Пустой теневой план не должен блокировать обычную учебную линию.
+        if not explicit and not options['active'] and dialogue.get('individual_required', False) is False:
+            return None
         raise ValueError('Нет открытых вопросов для учебного звонка')
     if example == 'repeat':
         local['may_restate'] = ['offers.price']
@@ -606,6 +638,17 @@ def training_map(service, cid, config_version, example, *, dual=None, session_id
     mapping = _plan(local, view, dual, options, contact='training', event=session, context=context)
     if _publish_state(service, cid, config_version) != view:
         raise ValueError('Публикация изменилась во время подготовки')
-    if options and not options['active'] and not explicit:
+    # Учебная линия не проходит через dispatch. Проверяем доступ ещё раз
+    # после чтения публикации, прежде чем передать ей текст провайдера.
+    latest = settings(dual, service.owner, cid, path=service.path)
+    if mapping['source'] == 'deepseek' and not (
+            latest and latest['enabled'] and not latest['shadow']
+            and latest['revision'] == mapping['policy_revision']):
+        if options['required'] or dialogue.get('individual_required', False) is not False:
+            raise ValueError('revoked:individual_required')
+        mapping = dict(local, source='local_card', reason='revoked')
+    if latest and latest['required'] and not latest['shadow'] and mapping['source'] != 'deepseek':
+        raise ValueError('access_closed:individual_required')
+    if not explicit and not (latest and latest['active']):
         return None
     return mapping

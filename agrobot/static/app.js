@@ -1647,6 +1647,10 @@ async function save() {
     await api(campaign('/knowledge'),'POST',{version:S.c.knowledge_version,documents:S.docs});
   }else{
     applyPairs();
+    const optional=list(S.c.blocks.dialogue.optional_questions);
+    const available=optional.length&&optionalFields();
+    if(optional.some(q=>available.get(q.path)!==q.text))
+      throw Error('В разделе «Поля карточки» обновите или удалите условные вопросы для изменённых полей.');
     await api(campaign(''),'PUT',{version:S.c.version,name:S.c.name,blocks:S.c.blocks});
   }
   S.dirty=false;
@@ -1899,6 +1903,8 @@ async function handle(act,id,b) {
     case 'publish':return publish();
     case 'reassign':return reassign();
     case 'tab':return goTab(id);
+    case 'optional-edit':return editOptionalQuestion(id);
+    case 'optional-remove':S.c.blocks.dialogue.optional_questions.splice(Number(id),1);return editView();
     case 'add-pair':S.pairs[id].push(['','']);return editView();
     case 'remove-pair':{const [key,index]=id.split(':');S.pairs[key].splice(Number(index),1);return editView();}
     case 'remove':
@@ -2243,6 +2249,51 @@ function edKnowledge(){
     `<label class="search ed-search">${ic('search')}<input type="search" aria-label="Поиск по документам черновика" id="ed-search" placeholder="Найти в документах"></label>
     <div id="ed-hits">${edKnowledgeRows()}</div>`;
 }
+function optionalFields(){
+  const allowed=new Map(allFields().filter(([key,f])=>key&&f.type!=='array<object>'&&f.ask_in_call&&
+    !f.required_for_completion&&typeof f.question==='string'&&/^[^?]{3,239}\?$/u.test(f.question)&&
+    !/[\p{C}\p{Z}]/u.test(f.question.replaceAll(' ','')))
+    .map(([key,f])=>[key,f.question]));
+  // Repeat the draft guard after any change to the columns or their order.
+  for(const table of S.c.blocks.schema.fields){
+    if(table.type!=='array<object>')continue;
+    const columns=list(table.fields).filter(f=>f.ask_in_call);
+    const label=columns.find(f=>f.type==='string');
+    if(label&&columns.some(f=>f.required_for_completion))allowed.delete(table.key+'.'+label.key);
+  }
+  return allowed;
+}
+function optionalQuestions(){
+  const rows=list(S.c.blocks.dialogue.optional_questions), allowed=optionalFields();
+  return edDisclosure('Условные вопросы · '+rows.length,
+    '<p class="tip">Условный вопрос исключается из начального плана. Его может предложить второй контур по словам собеседника. Для применения сохраните черновик и опубликуйте кампанию.</p>'+
+    rows.map((q,i)=>edRow(`<strong>${esc(q.text)}</strong><p class="tip">${esc(q.path)} · ${esc(q.trigger_terms.join(', '))} · Приоритет ${esc(q.priority)}</p>`+
+      (allowed.get(q.path)===q.text?'':'<p class="danger">Поле изменилось. Обновите или удалите условие.</p>'),
+      edButton('optional-edit',i,'Изменить')+edButton('optional-remove',i,'Удалить'))).join('')+
+    (rows.length<32?edButton('optional-edit','','Добавить условие','plus'):''),'optional-questions');
+}
+function editOptionalQuestion(id){
+  const d=S.c.blocks.dialogue, rows=list(d.optional_questions), index=id===''?rows.length:Number(id);
+  const current=rows[index], allowed=optionalFields();
+  const choices=[...allowed].filter(([key])=>!rows.some((q,i)=>i!==index&&q.path===key))
+    .map(([key,text])=>[key,key+' · '+text]);
+  if(!choices.length)throw Error('Для свободного необязательного поля включите «Выяснить в разговоре» и задайте вопрос из 4–240 символов с одним вопросительным знаком в конце. Название позиции с обязательными колонками должно остаться в основном плане.');
+  dialog('Условный вопрос',
+    select('Поле и вопрос из карточки','path',[['','Выберите поле'],...choices],current?.path,'required')+
+    input('Слова или фразы через запятую','terms',current?.trigger_terms.join(', '),'text','required')+
+    input('Приоритет от 0 до 100','priority',current?.priority??50,'number','required min="0" max="100" step="1"'),
+    'Применить',data=>{
+      const path=data.get('path'), priority=Number(data.get('priority'));
+      const trigger_terms=data.get('terms').split(',').map(s=>s.trim());
+      if(index>=32||!choices.some(([key])=>key===path)||!Number.isInteger(priority)||priority<0||priority>100)
+        throw Error('Проверьте выбранное поле и приоритет.');
+      if(trigger_terms.length>12||trigger_terms.some(s=>!/^[\p{L}\p{N}_ -]{2,64}$/u.test(s)))
+        throw Error('Введите от 1 до 12 фраз по 2–64 символа. Разрешены буквы, цифры, пробелы, дефис и подчёркивание.');
+      rows[index]={path,text:allowed.get(path),priority,trigger_terms};
+      d.optional_questions=rows;
+      editView();
+    });
+}
 function edSchema(){
   const path='c.blocks.schema.fields', fields=get(path);
   const fieldRow=(f,p)=>edRow(`<strong>${esc(f.label||f.key||'Без названия')}</strong><p class="tip">${esc(word(f.type))}${f.required_for_completion?' · Обязательно':''}${f.required_before_call?' · До звонка':''}</p>`,edOpen(p));
@@ -2257,7 +2308,7 @@ function edSchema(){
         <p class="tip">У каждой позиции свой item_id. Условия одной позиции не меняют соседние строки.</p>
         ${list(f.fields).map((child,j)=>fieldRow(child,p+'.fields.'+j)).join('')}
         <div class="ed-inset">${edButton('add-field',p+'.fields','Добавить колонку','plus')}</div></div>`;
-    }).join('');
+    }).join('')+optionalQuestions();
 }
 function edFunnel(){
   const f=S.c.blocks.funnel, labels=new Map(allFields().map(([k,v])=>[k,v.label||k]));

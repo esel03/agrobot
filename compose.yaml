@@ -1,0 +1,60 @@
+name: agrobot-local
+
+x-sandbox: &sandbox
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+  pids_limit: 128
+  init: true
+  stop_grace_period: 15s
+
+services:
+  app:
+    <<: *sandbox
+    build:
+      context: .
+      dockerfile: containers/Dockerfile
+      target: web
+    network_mode: none
+    volumes:
+      - state:/state
+      - ipc:/ipc
+    healthcheck:
+      test: ["CMD", "python", "-IB", "/opt/tests/smoke.py"]
+      interval: 15s
+      start_period: 10s
+      start_interval: 2s
+      timeout: 7s
+      retries: 3
+  gateway:
+    <<: *sandbox
+    build:
+      context: .
+      dockerfile: containers/Dockerfile
+      target: gateway
+    depends_on:
+      app:
+        condition: service_healthy
+    volumes:
+      - ipc:/ipc:ro
+    ports:
+      - "127.0.0.1:${AGROBOT_PORT:-18787}:18787"
+    networks: [local]
+    healthcheck:
+      test: ["CMD", "python", "-IB", "-c", "import http.client as h; c=h.HTTPConnection('127.0.0.1',18787,timeout=4); c.request('GET','/'); r=c.getresponse(); assert r.status==200 and b'workspace' in r.read()"]
+      interval: 15s
+      start_period: 10s
+      start_interval: 2s
+      timeout: 7s
+      retries: 3
+
+volumes:
+  state:
+  ipc:
+networks:
+  local:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"

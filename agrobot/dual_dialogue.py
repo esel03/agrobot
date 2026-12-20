@@ -628,8 +628,22 @@ class DualDialogue:
                 return 'reason'
             if self._value(addr) is not None or addr in self.pending or addr in self.deferred:
                 return 'closed'
-            if item and item != self._target(path, span['start'], span['end'], ticket.focus, ticket.mentions, text=turn['text']):
-                return 'item'
+            # A clipped quote may join a trigger from one lot with the name
+            # of the next. New conditional questions require the whole turn.
+            if (path in self.optional and addr not in self.queue
+                    and (proof['start'] != 0 or proof['end'] != len(turn['text']))):
+                return 'source'
+            if item:
+                # Conditional proposals quote the entire turn. An explicit item
+                # inside that quote takes precedence over the previous question.
+                named = {key for start, end, key in ticket.mentions.get(table, ())
+                         if proof['start'] <= start and end <= proof['end']}
+                if path in self.optional and named:
+                    if named != {item}:
+                        return 'item'
+                elif item != self._target(path, span['start'], span['end'], ticket.focus,
+                                          ticket.mentions, text=turn['text']):
+                    return 'item'
             # A matching proposal may raise priority within its existing group.
             # The published type, confirmation and approved wording stay immutable.
             if addr in self.queue:
@@ -644,8 +658,11 @@ class DualDialogue:
                     return 'reprioritized'
                 return 'duplicate'
             rule = self.optional.get(path)
+            # Match in the original turn so trimming a negation from the
+            # provider's quote cannot activate a negated trigger.
             if (not rule or spec.get('required_for_completion') or not any(
-                    terms(proof['quote'],rule['trigger_terms']))):
+                    proof['start'] <= start and end <= proof['end']
+                    for start, end, _ in terms(turn['text'], rule['trigger_terms']))):
                 return 'not_planned'
             self.queue[addr] = _question(path,item,spec,text=rule['text'],reason='conditional',
                                          priority=rule['priority'])
