@@ -187,6 +187,20 @@ def _finished(mapping):
                                  {'blocks': {'schema': mapping['schema']}}).values()))
 
 
+def _private_values(snapshot, stored):
+    # Неопросные реквизиты отсутствуют в самой карте. Для проверки служебных
+    # текстов берём их из того же снимка и не сохраняем второй экземпляр.
+    hidden = [stored.get(k) for k in ('contact', 'enterprise', 'manager', 'name', 'phone', 'address', 'notes')]
+    for entry in snapshot['blocks']['schema']['fields']:
+        table = entry['type'] == 'array<object>'
+        for field in entry['fields'] if table else (entry,):
+            if field.get('ask_in_call') or field.get('required_for_completion'):
+                continue
+            rows = stored.get(entry['key']) or [] if table else (stored,)
+            hidden.extend(row.get(field['key']) for row in rows if isinstance(row, dict))
+    return tuple(hidden)
+
+
 def _protect(mapping, allowed, texts, extra=()):
     """Известное скрытое значение нельзя вынести через вопрос к другому полю."""
     import unicodedata
@@ -196,10 +210,12 @@ def _protect(mapping, allowed, texts, extra=()):
 
     hidden = [k['value'] for k in mapping['known'] if k['path'] not in allowed]
     hidden.extend(extra)
-    fields = dialog_plan._fields({'blocks': {'schema': mapping['schema']}})
-    for path, field in fields.items():
-        if path not in allowed:
-            hidden.extend((path, field.get('label')))
+    for entry in mapping['schema']['fields']:
+        table = entry['type'] == 'array<object>'
+        for field in entry['fields'] if table else (entry,):
+            path = (entry['key'] + '.' if table else '') + field['key']
+            if path not in allowed:
+                hidden.extend((path, field.get('label')))
     candidates = [' ' + words(text) + ' ' for text in texts if text]
     for value in hidden:
         if value is None or isinstance(value, bool):
@@ -453,8 +469,8 @@ def reservation_context(job, snapshot, scope, revision, dual, options, start, cl
             return (latest == revision and current(reader, live, scope, snapshot, clock()) is None
                     and dual.current('call_plan', scope['campaign_id'], options['revision'], db=reader))
 
-    private = tuple(reservation['contact'].get(k) for k in ('enterprise','phone')) + tuple(
-        stored.get(k) for k in ('contact','enterprise','manager','name','phone','address','notes'))
+    private = _private_values(snapshot, stored) + tuple(
+        reservation['contact'].get(k) for k in ('enterprise', 'phone'))
     return dict(binding=binding, deadline=deadline, current=still_valid, private=private)
 
 
@@ -586,7 +602,7 @@ def training_map(service, cid, config_version, example, *, dual=None, session_id
                 return False
 
     context = dict(binding=dict(_request_info(view, stored, local['revision']), training_session=session),
-                   deadline=placed+5, current=still_published, private=())
+                   deadline=placed+5, current=still_published, private=_private_values(view, stored))
     mapping = _plan(local, view, dual, options, contact='training', event=session, context=context)
     if _publish_state(service, cid, config_version) != view:
         raise ValueError('Публикация изменилась во время подготовки')

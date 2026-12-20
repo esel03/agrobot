@@ -230,3 +230,14 @@ class Admission12(unittest.TestCase):
         mapping = dual_plan.training_map(self.queue, self.cid, 1, 'repeat', dual=dual)
         self.assertEqual(len(self.captured), 1)
         self.assertEqual(mapping['source'], 'local_card')
+
+    def test_non_interview_column_cannot_leak_through_another_prompt(self):
+        card = dual_plan.training_example('vat')
+        card['harvest_date'] = 'Голубика'
+        plan = dual_plan.build_map(self.view, card)
+        self.assertNotIn('harvest_date', plan['card'])
+        private = dual_plan._private_values(self.view, card)
+        for text in ('Какой НДС, если Голубика?', 'НДС и offers.price?', 'НДС за контактное лицо?'):
+            plan['questions'][0]['text'] = text
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'export_denied'):
+                dual_plan._payload(plan, ['offers.vat'], uuid4().hex, private=private)
