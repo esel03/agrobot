@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from itertools import combinations, product
 from math import isfinite
+import re
 
 
 @dataclass(frozen=True)
@@ -202,12 +203,35 @@ def _evidence_rows(request):
     return sorted(rows, key=lambda row: row[0])
 
 
+_PROHIBITION = re.compile(r'\bне\s+[а-яё]+(?:йте|ите|ьте)\b',re.I)
+_CLAUSES = re.compile(r'[^,;.!?\n]+')
+_DISJUNCTION = re.compile(r'\b(?:или|либо)\b',re.I)
+
+
+def _literal_candidates(text, rows):
+    """Keep instructions scoped to their own clause; never issue a forbidden item.
+
+    Only treat an unambiguous single-topic negative imperative as a veto.
+    Mixed instructions, questions and quoted mentions are for the interpreter.
+    """
+    restricted = set()
+    for part in _CLAUSES.finditer(text):
+        if not _PROHIBITION.search(part[0]):
+            continue
+        mentions = {item['target'] for start,end,item in rows if start>=part.start() and end<=part.end()}
+        if len(mentions)==1:
+            restricted.update((a,b) for a,b,item in rows if a>=part.start() and b<=part.end())
+    return [(a,b,x) for a,b,x in rows if (a,b) not in restricted]
+
+
 def choice_form(request):
     """Let the decoder select a speech act and a complete set of literal citations."""
     rows = _evidence_rows(request)
     if not rows:
         return None
     catalog = request['targets']
+    if len(catalog)>1:
+        rows=_literal_candidates(request['text'],rows)
     choices = {}
     for size in range(min(len(catalog), len(rows)), 0, -1):
         for group in combinations(rows, size):
@@ -256,6 +280,36 @@ def choice_form(request):
             'запрещает действие. «Не включайте рассылку» означает refusing, negative, 0. '
             '«Включите рассылку» означает asking_for_change, positive. Номер варианта из '
             'candidates выбери по смыслу. Ответ не даёт разрешения на действие. Верни JSON. /no_think')
+    # Do not let a partial menu turn distinct competing values into an apparent unique choice.
+    # This limit applies to a single object, never to separate positions in a list.
+    single = len(catalog)==1
+    alternatives = {name:words for key, fields in _available(request)
+                    for name,words in fields.items() if single and len(words)>1}
+    if alternatives:
+        complete = all(any(row['fields'][name] == w for _,_,row in rows)
+                       for name,words in alternatives.items() for w in words)
+        if not complete:
+            schema['properties']['selection'] = _options('0')
+            instruction += ' Not all alternatives support a separate complete quote. Request clarification.'
+        elif not _DISJUNCTION.search(request['text']):
+            instruction += (
+                ' This catalog also supports readback of a corrected fact. For an explicit correction '
+                'or clarification of the stated value, use asking_for_information, positive, and '
+                'choose the current value only. If alternatives are unresolved or there is no '
+                'current request, use undecided, unsure, selection 0.')
+    elif len(catalog)>1 and all(t['kind']=='propose' for t in catalog.values()):
+        instruction += (
+            ' IMPORTANT: Select one numbered GROUP containing ALL requested items together. '
+            'A single proposal may contain many items, do not stop at the first one.')
+    elif all(t['kind']=='read' for t in catalog.values()) and (
+            len(catalog)>1 and _PROHIBITION.search(request['text']) or any(
+            re.search(r'\b(?:не|без)\b', word, re.I)
+            for _,fields in _available(request) for matches in fields.values() for word in matches)):
+        instruction += (
+            ' Reading a fact aloud, repeating a stated detail or providing information verbally is '
+            'asking_for_information, positive. A negative attribute is data, not a refusal. '
+            'If asked to say one thing and omit another, speak only about the first one. '
+            'This is asking_for_information, NOT asking_for_change.')
     data = dict(instruction=instruction, context=request['context'], targets=targets,
                 candidates=choices, text=request['text'])
     return data, schema

@@ -193,7 +193,7 @@ def preview(schema, funnel, card, context) -> dict:
     # Молчание не даёт нового основания даже для правил is_null и empty_array.
     if line == 'answered' and context.get('qualify', True):
         positions = card.get(funnel.get('positions_field')) or []
-        has_positions = any(key != 'item_id' and value is not None and value != ''
+        has_positions = any(key != 'item_id' and value is not None and (not isinstance(value, str) or value.strip())
                             for row in positions for key, value in row.items())
         rule, busy = _qualification(funnel, card, context, has_positions)
         if not reason or has_positions:
