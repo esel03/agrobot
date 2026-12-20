@@ -20,7 +20,7 @@ LOADS = (1, 3)
 SOURCES = ('regular', 'map', 'early_text', 'semantic_audio')
 PAIRS = ('БА', 'ДБ', 'ДЕ', 'ГБ', 'ЕБ', 'ДГ')
 ID = re.compile(r'[a-zA-Z0-9._/-]{1,128}')
-TIMES = ('rx_start', 'rx_last_voice', 'physical_end', 'detector', 'asr_start', 'final', 'qwen_start', 'qwen_end',
+TIMES = ('endpoint', 'rx_start', 'rx_last_voice', 'physical_end', 'detector', 'asr_start', 'final', 'qwen_start', 'qwen_end',
          'piper_start', 'piper_end', 'authorized', 'first_sent', 'heard', 'last_heard',
          'playback_started', 'playback_done', 'playback_aborted', 'cancel', 'resumed', 'stable', 'miss',
          'queue_start', 'queue_end', 'partial', 'flush', 'false_end', 'word_loss',
@@ -93,9 +93,22 @@ class Trace:
                          turn=turn, reason=reason, response_id=response_id, revision=revision, chunk=chunk).items():
             if v is not None and v != '':
                 row[k] = _tag(v)
+        if event=='endpoint':
+            if type(extra.get('quiet_ms')) in (int,float):
+                row['quiet_ms']=_number(extra['quiet_ms'])
+            if type(extra.get('applied')) is bool:
+                row['applied']=extra['applied']
         with self._lock:
             self.events.append(row)
         return True
+
+    def begin_control(self):
+        """Выделить подтверждённую прелюдию, не смешивать её времена с контрольной репликой."""
+        with self._lock:
+            if 'preparation' in self.series:
+                raise ValueError('Повторная граница измерения')
+            self.series['preparation'] = sorted(self.events,key=lambda r:r['t_ns'])
+            self.events = []
 
     def delivery(self, response_id, generation):
         """Отследить фактический ответ проигрывателя до единственного допуска движка."""
@@ -157,14 +170,24 @@ def measure(trace, ref):
     allowed, heard, done = (matched(k,delivery=True) for k in ('authorized','heard','playback_done'))
     unstable = any(r.get('candidate') == candidate for k in (
         'cancel','revoke','candidate_discarded','playback_aborted') for r in events[k])
-    strict = (ref['mode'] == 'free' and ref['response'] and trace['quality_ok'] is True
+    # ПГ-02 разрешает новую стабилизацию после отзыва. Отдельно
+    # показываем более жёсткое условие без предшествующих запусков.
+    prior_runs=[r for r in events['qwen_start'] if r.get('candidate')!=candidate]
+    prior_revoked=all(r.get('candidate') and r.get('turn')==turn and q0 is not None
+            and any(c.get('candidate')==r['candidate'] and c.get('turn')==turn
+                    and c.get('reason')=='changed' and r['t_ns']<c['t_ns']<q0
+                    for c in events['candidate_discarded']) for r in prior_runs)
+    timing = (ref['mode'] == 'free' and ref['response'] and not events['word_loss']
+              and not events['unserved'] and not events['false_end']
               and source == 'semantic_audio' and recv is not None and not unstable
-              and len(events['qwen_start']) == len(events['first_sent']) == len(events['playback_done'])
+              and prior_revoked and len(events['first_sent']) == len(events['playback_done'])
               == len(events['authorized']) == len(events['final']) == 1
               and first('final').get('turn') == turn and matched('stable') is not None
               and None not in (q0,q1,p0,p1,end,final,allowed,sent,heard,done)
               and len({r.get('revision') for r in events['partial'] if r.get('turn') == turn
                        and r.get('revision') is not None and r['t_ns'] <= matched('stable')}) >= 2
+              and matched('playback_started',delivery=True) is not None
+              and sent <= matched('playback_started',delivery=True) <= done
               and matched('stable') <= q0 < end <= final <= allowed < sent <= heard <= done
               and q0 <= q1 <= p0 <= p1 < final)
     reasons = Counter(r.get('reason','unknown') for k in ('miss','cancel','revoke','candidate_discarded')
@@ -172,12 +195,13 @@ def measure(trace, ref):
     zero = ts('rx_start') or ts('partial') or end
     # Журнал без текста и PCM. Сохраняет и параллельные расчёты отозванного кандидата.
     timeline = [dict(event=r['event'], ms=_delay(r['t_ns'], zero),
-                     **{k:r[k] for k in ('candidate','turn','generation','reason','source','response_id','revision','chunk') if k in r})
+                     **{k:r[k] for k in ('candidate','turn','generation','reason','source','response_id','revision','chunk','quiet_ms','applied') if k in r})
                 for r in sorted(trace['events'], key=lambda v:v['t_ns'])]
     return dict(id=trace['id'], series=trace.get('series','local_only'), setup=trace.get('setup'),
                 timeline=timeline, unpaired_review=bool(events['unpaired_review']), attempt=trace['attempt'], session=trace['session'], profile=trace['profile'],
                 source=source, expected=ref['response'], quality=trace['quality_ok'],
-                g2=bool(strict), audible_ms=audible, internal_ms=internal,
+                g2_candidate_timing=bool(timing), g2_timing=bool(timing and not prior_runs),
+                g2=bool(timing and not prior_runs and trace['quality_ok'] is True), audible_ms=audible, internal_ms=internal,
                 qwen_ms=_delay(ts('qwen_end'),ts('qwen_start')), piper_ms=_delay(ts('piper_end'),ts('piper_start')),
                 detection_ms=_delay(ts('detector'),end), asr_ms=_delay(final,ts('asr_start')),
                 queue_ms=_delay(ts('queue_end'),ts('queue_start')), check_ms=_delay(ts('authorized'),final),
@@ -214,7 +238,8 @@ def group(rows, meta):
                 sources={k:sum(r['source']==k for r in expected) for k in (*SOURCES,'unknown')},
                 reasons=dict(sum((Counter(r['reasons']) for r in rows),Counter())),
                 costs={k:dict(n=len(v),value=max(v) if k.endswith('_peak_mib') else sum(v)) for k,v in costs.items() if v},
-                g2=times,g2_fraction=round(len(strict)/n,5),g2_target=(
+                g2_candidate_timing_count=sum(r['g2_candidate_timing'] for r in valid),
+                g2_timing_count=sum(r['g2_timing'] for r in valid),g2=times,g2_fraction=round(len(strict)/n,5),g2_target=(
                     'не доказана' if not confidence else 'выполнена'
                     if times['median_ms'] <= 300 and times['p95_ms'] <= 500 else 'не выполнена'),
                 metrics={k:_stats(r[k] for r in (expected if k=='internal_ms' else valid)) for k in
