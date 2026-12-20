@@ -125,7 +125,13 @@ def application():
         demo.state.public_demo = True
         return demo
     private.mkdir(mode=0o700)
-    return create_app(private / 'session.sqlite', owner_id='local', studio=models,
+    dual = None
+    if Path('/policy.json').is_file():
+        import json
+        from agrobot.dual import Dual
+        dual = Dual(private / 'session.sqlite', 'local', config=json.loads(Path('/policy.json').read_text()),
+                    broker='/ipc/dual.sock')
+    return create_app(private / 'session.sqlite', owner_id='local', studio=models, dual=dual,
                       allow_training=True, allow_stock=True, executor=None)
 
 

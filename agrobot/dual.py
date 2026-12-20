@@ -58,9 +58,12 @@ def digest(value):
 
 
 def read_envelope(message, operation, alias, validate):
-    if (type(message) is not dict or set(message) != {'schema_version', 'operation', 'request_alias', 'result'}
-            or type(message['schema_version']) is not int or message['schema_version'] != _FORMAT
-            or message['operation'] != operation or message['request_alias'] != alias):
+    if type(message) is not dict or set(message) != {'schema_version', 'operation', 'request_alias', 'result'}:
+        raise DualError('wrong_envelope')
+    if message['request_alias'] != alias:
+        raise DualError('alias_mismatch')
+    if (message['operation'] != operation
+            or type(message['schema_version']) is not int or message['schema_version'] != _FORMAT):
         raise DualError('wrong_envelope')
     result = message['result']
     if type(result) is not dict or set(result) != _RESULTS[operation] or len(encode(result)) > 32768:
@@ -108,10 +111,13 @@ def _access(config, owner, operation, campaign):
 
 
 class Dual:
-    def __init__(self, path, owner, *, config=None):
+    def __init__(self, path, owner, *, config=None, broker=None):
         self.path, self.owner = Path(path).resolve(), owner
         self._config = deepcopy(config or {})
         self._key = self._config.pop('api_key', None)
+        self._broker = broker
+        if broker is not None and self._key:
+            raise ValueError('ambiguous provider')
         self._lock, self._active = RLock(), {}
         with closing(self.connect()) as db, db:
             db.executescript(_SCHEMA)
@@ -198,7 +204,7 @@ class Dual:
         rev = opts['revision']
         job = digest([self.owner, operation, scope, event, version])
         deadline = started + opts['timeout']
-        alias = 'r' + uuid4().hex[:16]
+        alias = 'r' + uuid4().hex[:12]
         claimed, control, status = False, None, 'invalid_input'
         try:
             if not opts['enabled']:
@@ -228,7 +234,7 @@ class Dual:
                            (self.owner, job, operation, campaign, rev, encode(scope), fingerprint, alias,
                             'pending', now, now+opts['timeout'], now+opts['retention_hours']*3600))
             claimed = True
-            if not self._key:
+            if not self._key and self._broker is None:
                 raise DualError('no_key')
             from .deepseek import CheckTransport, DeepSeekClient
 
@@ -251,9 +257,13 @@ class Dual:
             timer.start()
             try:
                 status = 'provider_failure'
-                client = DeepSeekClient('https://api.deepseek.com/chat/completions', self._key, timeout=opts['timeout'])
-                message = client.request_dual(dict(operation=operation, schema_version=_FORMAT,
-                                                   request_alias=alias, data=clean), instruction, control=control)
+                envelope = dict(operation=operation, schema_version=_FORMAT, request_alias=alias, data=clean)
+                if self._broker is not None:
+                    from .dual_broker import exchange
+                    message = exchange(self._broker, control, envelope)
+                else:
+                    client = DeepSeekClient('https://api.deepseek.com/chat/completions', self._key, timeout=opts['timeout'])
+                    message = client.request_dual(envelope, instruction, control=control)
                 status = 'bad_response'
                 result = read_envelope(message, operation, alias, validate)
                 control.remaining()

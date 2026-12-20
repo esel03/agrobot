@@ -1,4 +1,5 @@
 from pathlib import Path
+from contextlib import ExitStack
 import time,os,subprocess,sys,stat,secrets,runpy,fcntl,hashlib,shutil,resource,signal
 base=Path('/run/agrobot-web52')
 sales='--sales' in sys.argv
@@ -6,6 +7,9 @@ bench='--bench' in sys.argv or sales
 probe='--probe' in sys.argv or bench
 model14='--14b' in sys.argv
 public_demo='--public-demo' in sys.argv
+use_dual = '--dual-policy' in sys.argv
+if use_dual and (public_demo or probe):
+    raise ValueError('Second circuit is for private Studio only')
 if public_demo and probe:
     raise ValueError('Public and internal test modes are mutually exclusive')
 demo_state=Path('/srv/agrobot/browser-mvp')
@@ -108,6 +112,7 @@ work=store/'sandbox'
 work.mkdir(mode=0o700)
 ticket=store/'entry'
 proc=None
+providers=ExitStack()
 def stop(*unused):
     raise SystemExit(0)
 try:
@@ -131,6 +136,24 @@ try:
         mount+=['--bind',demo_state,'/public_demo']
     elif not probe:
         mount+=['--bind',store/'state','/campaign_db']
+    if use_dual:
+        import json
+        config=Path(sys.argv[sys.argv.index('--dual-policy')+1])
+        if (not config.is_absolute() or config.resolve(strict=True)!=config or not config.is_file()
+                or config.stat().st_uid!=os.getuid() or config.stat().st_mode & 0o077
+                or config.stat().st_size>131072):
+            raise ValueError('Use a private policy file')
+        sys.path.insert(0,str(work))
+        from agrobot.dual_broker import broker
+        policy=json.loads(config.read_text())
+        if set(policy)-{'owner','mode','synthetic','approved','version','operations','campaigns','vocabulary'}:
+            raise ValueError('Unexpected policy values')
+        if not (store/'state'/'session.sqlite').is_file():
+            raise ValueError('Create the private Studio database before enabling the second circuit')
+        providers.enter_context(broker(work/'run'/'dual.sock',store/'state'/'session.sqlite',policy,
+                                       sys.stdin.buffer.readline(256).decode().strip()))
+        (work/'dual.json').write_text(json.dumps(policy,allow_nan=False))
+        mount+=['--ro-bind',work/'dual.json','/policy.json']
     if bench:
         mount+=['--ro-bind',release/'compare_calls.py','/bench52']
         samples = base/'fixed52'
@@ -177,5 +200,6 @@ finally:
         proc.terminate()
         try: proc.wait(timeout=5)
         except subprocess.TimeoutExpired: proc.kill()
+    providers.close()
     ticket.unlink(missing_ok=True)
     shutil.rmtree(work)
