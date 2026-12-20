@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import RLock, Timer
-from time import time, monotonic
+from time import time, monotonic, sleep
 from math import isfinite
 from uuid import uuid4
 
@@ -231,6 +231,30 @@ class Dual:
                       VALUES(?,?,?,?,?,?,?,?,?,?)''', (self.owner, campaign, op, rev, job, time(), reason,
                                                     sent, round((monotonic()-start)*1000), encode(usage or {})))
 
+    def _join_review(self, campaign, job, revision, fingerprint, started, deadline, check):
+        """A parallel finalizer may consume the same verified result. Never hold a writer while waiting."""
+        with closing(self.connect()) as db:
+            db.execute('PRAGMA busy_timeout=100')
+            while monotonic() < deadline:
+                check()
+                if not self.current('call_review', campaign, revision, db=db):
+                    raise DualError('revoked')
+                row = db.execute('SELECT * FROM dual_jobs WHERE owner=? AND job=?', (self.owner,job)).fetchone()
+                if not row or row['policy'] != revision or row['digest'] != fingerprint:
+                    raise DualError('stale_input')
+                if row['state'] == 'done' and row['result'] and row['expires'] > time():
+                    with db:
+                        self._audit(db,campaign,'call_review',revision,job,'joined',started)
+                    return json.loads(row['result'])
+                if row['state'] != 'pending':
+                    raise DualError(row['state'] if row['state'] in (
+                        'cancelled','revoked','deadline','bad_response','provider_failure','no_key') else 'already_closed')
+                remaining = min(deadline - monotonic(), row['deadline'] - time())
+                if remaining <= 0:
+                    break
+                sleep(min(.02,remaining))
+        raise DualError('deadline')
+
     def request(self, operation, *, scope, event, version, payload, instruction, validate,
                 binding=None, deadline=None, still_valid=None):
         started = monotonic()
@@ -348,6 +372,11 @@ class Dual:
                 status = str(exc)
             elif monotonic() >= deadline or isinstance(exc, TimeoutError):
                 status = 'deadline'
+            if status == 'pending' and operation == 'call_review' and not claimed:
+                try:
+                    return self._join_review(campaign, job, rev, fingerprint, started, deadline, check)
+                except DualError as failure:
+                    status = str(failure)
             if control is not None and not self.current(operation, campaign, rev):
                 status = 'revoked'
             with closing(self.connect()) as db, db:
