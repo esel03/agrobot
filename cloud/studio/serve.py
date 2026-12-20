@@ -5,10 +5,14 @@ sales='--sales' in sys.argv
 bench='--bench' in sys.argv or sales
 probe='--probe' in sys.argv or bench
 model14='--14b' in sys.argv
+public_demo='--public-demo' in sys.argv
+if public_demo and probe:
+    raise ValueError('Public and internal test modes are mutually exclusive')
+demo_state=Path('/srv/agrobot/browser-mvp')
 slots=3
 model_name='Qwen3-14B-Q4_K_M' if model14 else 'Qwen3-4B-Q4_K_M'
 digest='500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0' if model14 else '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
-store=base/('lab' if probe else 'private')
+store=base/('public' if public_demo else 'lab' if probe else 'private')
 release=Path(__file__).resolve().parent
 root=release.parents[1]
 os.umask(0o077)
@@ -76,7 +80,12 @@ for name in ('index.html','phone.css','audio.js','phone.js'):
     data['handset/'+name]=(phone/name).read_bytes()
 web=data['web.py'].decode()
 assert web.count('    return app\n')==1
-web=web.replace('    return app\n','    from .phone_api import install\n    install(app,service,studio)\n    from .handsets import install as install_phones\n    install_phones(app,service,studio)\n    return app\n')
+phone_hook='' if public_demo else '    from .phone_api import install\n    install(app,service,studio)\n'
+web=web.replace('    return app\n',phone_hook+
+                '    from .handsets import install as install_phones\n    install_phones(app,service,studio)\n    return app\n')
+if public_demo:
+    if 'install(app,service,studio)' in web:
+        raise RuntimeError('No private phone routes in the public workspace')
 if sales:
     web=web.replace('    return app\n','''    from . import sales_probe, routed_probe, character_probe, card_probe, neutral_probe
     results = []
@@ -95,7 +104,7 @@ if '--check' in sys.argv:
     for name,payload in data.items():
         if name.endswith('.py'):
             compile(payload,name,'exec')
-    if b'/statistics' not in data['web.py'] or b'install(app,service,studio)' not in data['web.py']:
+    if b'/statistics' not in data['web.py'] or b'install_phones(app,service,studio)' not in data['web.py']:
         raise RuntimeError('Missing studio endpoints')
     print('Release and models verified',len(data),flush=True)
     raise SystemExit(0)
@@ -113,14 +122,20 @@ try:
         dest.write_bytes(payload)
     engine=(release/'engine.py').read_text()
     engine=engine.replace("Qwen3-4B-Q4_K_M.gguf",model_name+".gguf")
-    if not probe:
+    if not probe and not public_demo:
         engine=engine.replace("private = Path('/tmp/studio')","private = Path('/campaign_db')").replace('private.mkdir(mode=0o700)','private.mkdir(mode=0o700,exist_ok=True)')
     (work/'engine.py').write_text(engine)
     args=remote['runtime'](work)
-    login=secrets.token_hex(32).encode()
-    mount=['--ro-bind','/run/agrobot-call52','/phone',
-           '--ro-bind','/run/agrobot-handsets','/handsets']
-    if probe:
+    login=b'' if public_demo else secrets.token_hex(32).encode()
+    mount=['--ro-bind','/run/agrobot-handsets','/handsets']
+    if not public_demo:
+        mount+=['--ro-bind','/run/agrobot-call52','/phone']
+    if public_demo:
+        db=demo_state/'session.sqlite'
+        if db.resolve()!=db or not db.is_file() or db.stat().st_nlink!=1 or db.stat().st_uid!=os.getuid():
+            raise ValueError('Missing isolated demo database')
+        mount+=['--bind',demo_state,'/public_demo']
+    elif probe:
         mount+=['--ro-bind',release/'asterisk/probe52.conf','/phone_probe']
     else:
         mount+=['--bind',store/'state','/campaign_db']
@@ -150,13 +165,17 @@ try:
         assert ready==b'STUDIO_READY_STOCK', (ready,proc.poll())
         if snapshot()[0]!=revision: raise RuntimeError('Release changed during startup')
         assert (work/'run/sock').is_socket()
-        ticket.write_bytes(login)
+        if not public_demo:
+            ticket.write_bytes(login)
         del login
         print("STUDIO_READY_STOCK",flush=True)
-    opened=proc.stdout.readline().strip()
-    assert opened==b'STUDIO_OPENED'
-    ticket.unlink(missing_ok=True)
-    print("STUDIO_OPENED",flush=True)
+    if not public_demo:
+        opened=proc.stdout.readline().strip()
+        assert opened==b'STUDIO_OPENED'
+        ticket.unlink(missing_ok=True)
+        print("STUDIO_OPENED",flush=True)
+    else:
+        print("PUBLIC_DEMO_READY",flush=True)
     for event in proc.stdout:
         if event.startswith((b'Test turn ',b'Phone exception ')):
             print(event[:250].decode().strip(),flush=True)

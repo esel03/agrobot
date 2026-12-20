@@ -771,6 +771,8 @@ function render(){
   for (const [k,v] of [['campaign',S.c?.id],['manager',S.manager?.id]]) {
     if(v)url.searchParams.set(k,v);else url.searchParams.delete(k);
   }
+  if(S.page===1&&S.tab==='contacts')url.searchParams.set('tab','contacts');
+  else url.searchParams.delete('tab');
   history.replaceState(null,'',url);
   detachPhone();browserPhoneView?.detach();browserPhoneView=null;
   cancelOverview();renderHeader();
@@ -793,6 +795,8 @@ if(!S.c){
   root.innerHTML=(S.tree.studio.iphone?'<section class="iphone box row" id="iphone" aria-label="Звонок на iPhone"></section>':'')+[editorPage,queuePage,resultsUI,journalUI][S.page]();
   if(S.tree.studio.iphone)attachPhone();
   else if(S.tree.studio?.browser_phone)root.insertAdjacentHTML('afterbegin','<div class="bp-links">'+browserPhoneLink()+'</div>');
+  if(S.tree.studio?.public_demo)root.insertAdjacentHTML('afterbegin',
+    '<p class="sm muted" role="note">Открытая тестовая студия · Используйте только вымышленные номера и данные. Звонки поступают в браузер.</p>');
   if(S.page===0)editorAfterRender();
   if(S.page===1)queueAfterRender();
   if(S.page===2&&S.mode==='home')void loadOverview();
@@ -1682,7 +1686,11 @@ async function reload(mid,cid,page=S.page,tab=firstTab(page)){
     const selected=cid||(!mid&&manager?.campaigns[0]?.id);
     const c=selected?await api('/campaigns/'+enc(selected)):null;
     if(c&&(c.id!==selected||c.manager_id!==manager.id))throw Error('Сервер вернул другую кампанию.');
-    if(!S.tree&&!query.has('screen')&&c){page=2;tab=firstTab(page);}
+    if(!S.tree&&!query.has('screen')&&c){
+      page=tree.studio?.public_demo?1:2;
+      tab=tree.studio?.public_demo?'contacts':firstTab(page);
+    }
+    if(!S.tree&&page===1&&c&&query.get('tab')==='contacts')tab='contacts';
     Object.assign(S,{tree,manager,c,p:structuredClone(c?.profile||manager?.profile||{}),page,
       tab:c?tab:'profile',dirty:false,session:null,rental:null,rehearsal:false,trainings:[],history:[],docs:[],example:structuredClone(c?.sample||{}),
       queue:null,run:'',checked:new Set(),filters:{},mode:'home',uxDay:null,uxSearch:'',uxStatus:'',uxPage:0,uxRef:'',uxGoal:overviewGoals.get(c?.id)||'',uxMetric:0,uxDays:30,rows:[],resultSnapshot:null,resultError:null,refusals:[],attempts:[],selected:[],job:null,contact:null,importDraft:null});

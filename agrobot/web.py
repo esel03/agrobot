@@ -194,6 +194,7 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
         paths = {getattr(route, 'path', None) for route in app.routes}
         capabilities = dict(studio.capabilities(), iphone=_C + '/iphone' in paths,
                             browser_phone=_C + '/browser-phone' in paths,
+                            public_demo=getattr(app.state, 'public_demo', False),
                             training=training is not None, stock=stock is not None)
         return dict(service.tree(), csrf=csrf, started_at=started_at, studio=capabilities)
 

@@ -16,6 +16,7 @@ SPRINT = BASE / 'sprint-20261220'
 HOST = '127.0.0.1:8765'
 ORIGIN = 'http://' + HOST
 SOCK = '/ipc/sock'
+DEMO = Path('/public_demo')
 COOKIE = 'agrobot_owner_session'
 SECURE = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
           'Cross-Origin-Resource-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff'}
@@ -36,6 +37,8 @@ GATE = """<!doctype html><html lang="ru"><meta charset="utf-8">
 
 
 def restricted(app, ticket):
+    if ticket is None and not (DEMO.is_dir() and getattr(app.state, 'public_demo', False)):
+        raise RuntimeError('The private workspace requires owner authentication')
     cookie = secrets.token_hex(32)
     expires = time.monotonic() + 180
     used = False
@@ -59,6 +62,11 @@ def restricted(app, ticket):
                 or headers.getlist('host') != [HOST]
                 or headers.get('origin') not in (None, ORIGIN)):
             return await reject(scope, receive, send)
+        # Only the explicitly mounted, isolated demonstration workspace is public.
+        if ticket is None:
+            if req.url.path == '/_enter' or '/iphone' in req.url.path:
+                return await reject(scope, receive, send)
+            return await app(scope, receive, send)
         # Public receiver only. Studio, campaign API and operations still require the owner.
         if req.method in ('GET', 'HEAD') and req.url.path in {
                 '/phone-test/', '/phone-test/phone.css', '/phone-test/phone.js', '/phone-test/audio.js',
@@ -109,6 +117,15 @@ def application():
             not all(caps[k] is True for k in ('asr', 'llm', 'tts')) or set(caps['voices']) != {'Ирина', 'Дмитрий'}):
         raise RuntimeError('capabilities')
     private = Path('/tmp/studio')
+    if DEMO.is_dir():
+        if Path('/phone').exists() or Path('/campaign_db').exists() or not (DEMO/'session.sqlite').is_file():
+            raise RuntimeError('Public sandbox isolation')
+        demo = create_app(DEMO/'session.sqlite', owner_id='local', studio=models,
+                          allow_training=True, allow_stock=True, executor=None)
+        if any('/iphone' in getattr(route, 'path', '') for route in demo.routes):
+            raise RuntimeError('Private phone cannot be exposed in a demo')
+        demo.state.public_demo = True
+        return demo
     private.mkdir(mode=0o700)
     return create_app(private / 'session.sqlite', owner_id='local', studio=models,
                       allow_training=True, allow_stock=True, executor=None)
@@ -117,7 +134,9 @@ def application():
 async def run():
     os.umask(0o077)
     ticket = sys.stdin.buffer.readline(66).strip()
-    if len(ticket) != 64:
+    if DEMO.is_dir() and not ticket:
+        ticket = None
+    elif len(ticket) != 64 or DEMO.exists():
         raise RuntimeError('owner')
     app = application()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as inner:
