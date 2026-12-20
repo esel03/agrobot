@@ -82,7 +82,11 @@ class LocalTTS(_LocalModel):
         # One pool job owns the iterator, including cleanup after a late next().
         if stop.is_set():
             return
-        frames = iter(self.backend.synthesize(text, stop))
+        self.stream_frames(self.backend.synthesize(text, stop), stop, deliver, acknowledged)
+
+    @staticmethod
+    def stream_frames(source, stop, deliver, acknowledged):
+        frames = iter(source)
         try:
             for pcm in frames:
                 acknowledged.clear()
@@ -827,6 +831,10 @@ class DialogueSession:
         self._record(work, 'authorized')
         return dict(status='authorized', reason=None, permit=deepcopy(work.permit))
 
+    def _voice_source(self, work):
+        """Called on the owning loop only after the normal audio commit."""
+        return self._tts.stream, work.permit['text']
+
     async def play(self, permit):
         work = self._active
         if not work or not work.permit or work.committed or not _same(work.permit, permit):
@@ -883,8 +891,9 @@ class DialogueSession:
             if not work.interruption:
                 frames.put_nowait(_END)
 
+        stream, source = self._voice_source(work)
         producer = asyncio.create_task(self._run(
-            work, 'tts', self._tts.stream, work.permit['text'], work.stop, deliver, work.acknowledged))
+            work, 'tts', stream, source, work.stop, deliver, work.acknowledged))
         producer.add_done_callback(finished)
         count = 0
         try:
