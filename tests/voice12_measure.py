@@ -1,0 +1,265 @@
+"""Общий журнал замеров §12.1. Входы — неизменяемая разметка и метки monotonic_ns.
+
+Не принимает текст расшифровок, реплик, путей или PCM. Наличие события означает
+наблюдение на соответствующей стороне, отсутствующее время никогда не равно нулю.
+"""
+import argparse
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+from math import ceil, isfinite
+from pathlib import Path
+import re
+from statistics import median
+from threading import RLock
+from time import monotonic_ns
+
+CHANNELS = ('engine', 'studio', 'browser')
+MODES = 'АБВГДЕ'
+LOADS = (1, 3)
+SOURCES = ('regular', 'map', 'early_text', 'semantic_audio')
+PAIRS = ('БА', 'ДБ', 'ДЕ', 'ГБ', 'ЕБ', 'ДГ')
+ID = re.compile(r'[a-zA-Z0-9._/-]{1,128}')
+TIMES = ('physical_end', 'detector', 'asr_start', 'final', 'qwen_start', 'qwen_end',
+         'piper_start', 'piper_end', 'authorized', 'first_sent', 'heard', 'last_heard',
+         'playback_done', 'playback_aborted', 'cancel', 'resumed', 'stable', 'miss',
+         'queue_start', 'queue_end', 'partial', 'flush', 'false_end', 'word_loss',
+         'unserved', 'barge_in', 'revoke', 'fallback', 'candidate_discarded')
+COSTS = ('cpu_ms', 'gpu_peak_mib', 'rss_peak_mib', 'provider_usd', 'unconfirmed',
+         'wrong_fields', 'correct_fields', 'expected_fields', 'extra_questions',
+         'late_reviews', 'requested_reviews', 'false_ends', 'lost_words')
+
+
+def _number(val):
+    if type(val) not in (int, float) or not isfinite(val) or val < 0:
+        raise ValueError('Ожидается конечное неотрицательное число')
+    return val
+
+
+def _tag(val):
+    if type(val) not in (int, str) or not ID.fullmatch(str(val)):
+        raise ValueError('Требуется машинный идентификатор')
+    return val
+
+
+def corpus(path):
+    path = Path(path)
+    if path.is_dir():
+        path = path / 'manifest.json'
+    data = json.loads(path.read_text())
+    raw = (path.parent / 'expected.json').read_bytes()
+    if sha256(raw).hexdigest() != data['expected_sha256']:
+        raise ValueError('Нет согласованной разметки')
+    rows = data['records']
+    expected = json.loads(raw)
+    if (len(rows) != len(expected) or len(rows) < 200 or len(set(r['case'] for r in rows)) < 30
+            or len(set(r['id'] for r in rows)) != len(rows) or data['min_g2'] < 100
+            or data['accepted_answers'] != sum(r['response'] for r in rows)):
+        raise ValueError('Неполная контрольная серия')
+    for row, ref in zip(rows, expected):
+        if (not all(row[k] == v for k, v in ref.items())
+                or row['record'] != row['id']+'.wav' or not ID.fullmatch(row['id'])
+                or '/' in row['id'] or row['physical_end'] != row['speech_samples'][-1][-1]
+                or row['physical_end'] != row['physical_ms'] * 16
+                or sha256((path.parent / row['record']).read_bytes()).hexdigest() != row['sha256']):
+            raise ValueError('Данные записи или разметка изменены')
+    return data
+
+
+class Trace:
+    def __init__(self, row, *, channel, load, variant, session, attempt, profile, cold=False):
+        if channel not in CHANNELS or type(load) is not int or load not in LOADS or variant not in tuple(MODES):
+            raise ValueError('Нет такой группы')
+        self.series = dict(id=row['id'], sha256=row['sha256'], channel=channel, load=load,
+                           variant=variant, session=_tag(session), attempt=_tag(attempt),
+                           profile=_tag(profile), cold=bool(cold))
+        self.events = []
+        self._lock = RLock()
+
+    def mark(self, event, t_ns=None, candidate=None, generation=None, source=None,
+             turn=None, reason=None, **extra):
+        # Пропускаем только выбранные технические поля. Не копируем произвольный контекст.
+        if event not in TIMES:
+            return False
+        t_ns = monotonic_ns() if t_ns is None else t_ns
+        if type(t_ns) is not int or t_ns <= 0:
+            raise ValueError('Нужны целые наносекунды monotonic_ns')
+        row = dict(event=event, t_ns=t_ns)
+        for k, v in dict(candidate=candidate, generation=generation, source=source,
+                         turn=turn, reason=reason).items():
+            if v is not None and v != '':
+                row[k] = _tag(v)
+        with self._lock:
+            self.events.append(row)
+        return True
+
+    def snapshot(self, *, quality_ok=None, receiver=False, costs=None):
+        if quality_ok is not None and type(quality_ok) is not bool:
+            raise ValueError('Оценка ответа — булево значение или отсутствие проверки')
+        costs = costs or {}
+        if set(costs) - set(COSTS):
+            raise ValueError('Недопустимый показатель')
+        with self._lock:
+            events = sorted((r.copy() for r in self.events), key=lambda r:r['t_ns'])
+        return dict(self.series, events=events, quality_ok=quality_ok, receiver=receiver is True,
+                    costs={k:_number(v) for k,v in costs.items()})
+
+
+def _delay(t1, t0):
+    return round((t1 - t0) / 1e6, 4) if None not in (t1, t0) else None
+
+
+def _stats(samples):
+    data = sorted(v for v in samples if v is not None and v >= 0)
+    return dict(n=len(data), median_ms=round(median(data), 3) if data else None,
+                p95_ms=round(data[ceil(.95 * len(data)) - 1], 3) if data else None)
+
+
+def measure(trace, ref):
+    if trace['id'] != ref['id'] or trace['sha256'] != ref['sha256']:
+        raise ValueError('Несопоставимые записи')
+    events = defaultdict(list)
+    for r in sorted(trace['events'], key=lambda v:v['t_ns']):
+        events[r['event']].append(r)
+    def first(key):
+        return events[key][0] if events[key] else {}
+    def ts(key):
+        return first(key).get('t_ns')
+    packet = first('first_sent')
+    source = packet.get('source') or first('authorized').get('source', 'unknown')
+    if source not in SOURCES:
+        source = 'unknown'
+    end = ts('physical_end')
+    final = ts('final')
+    recv = ts('heard') if trace['receiver'] else None
+    sent = ts('first_sent')
+    audible, internal = _delay(recv, end), _delay(sent, final)
+    candidate, epoch, turn = (packet.get(k) for k in ('candidate','generation','turn'))
+    def matched(key, *, delivery=False):
+        rows = [r for r in events[key] if candidate and candidate == r.get('candidate')
+                and turn is not None and r.get('turn') == turn
+                and (not delivery or epoch is not None and r.get('generation') == epoch)]
+        return rows[0]['t_ns'] if len(rows) == 1 else None
+    q0, q1, p0, p1 = (matched(k) for k in ('qwen_start','qwen_end','piper_start','piper_end'))
+    allowed, heard, done = (matched(k,delivery=True) for k in ('authorized','heard','playback_done'))
+    unstable = any(r.get('candidate') == candidate for k in (
+        'cancel','revoke','candidate_discarded','playback_aborted') for r in events[k])
+    strict = (ref['mode'] == 'free' and ref['response'] and trace['quality_ok'] is True
+              and source == 'semantic_audio' and recv is not None and not unstable
+              and len(events['qwen_start']) == len(events['first_sent']) == len(events['playback_done'])
+              == len(events['authorized']) == len(events['final']) == 1
+              and first('final').get('turn') == turn and matched('stable') is not None
+              and None not in (q0,q1,p0,p1,end,final,allowed,sent,heard,done)
+              and matched('stable') <= q0 < end <= final <= allowed < sent <= heard <= done
+              and q0 <= q1 <= p0 <= p1 < final)
+    reasons = Counter(r.get('reason','unknown') for k in ('miss','cancel','revoke','candidate_discarded')
+                      for r in events[k])
+    return dict(id=trace['id'], attempt=trace['attempt'], session=trace['session'], profile=trace['profile'],
+                source=source, expected=ref['response'], quality=trace['quality_ok'],
+                g2=bool(strict), audible_ms=audible, internal_ms=internal,
+                qwen_ms=_delay(ts('qwen_end'),ts('qwen_start')), piper_ms=_delay(ts('piper_end'),ts('piper_start')),
+                detection_ms=_delay(ts('detector'),end), asr_ms=_delay(final,ts('asr_start')),
+                queue_ms=_delay(ts('queue_end'),ts('queue_start')), check_ms=_delay(ts('authorized'),final),
+                delivery_ms=_delay(recv,sent), residual_ms=_delay(ts('last_heard'),ts('resumed')),
+                cancelled=sum(len(events[k]) for k in ('cancel','revoke')), reasons=dict(reasons),
+                false_end=bool(events['false_end']) or ts('detector') is not None and end is not None and ts('detector')<end,
+                word_loss=bool(events['word_loss']), barge_in=bool(events['barge_in']),
+                preempted=audible is not None and audible < 0,
+                unserved=bool(events['unserved']) or (ref['response'] and trace['receiver'] and recv is None),
+                missing_receiver=not trace['receiver'], duplicate=len(events['first_sent'])>1,
+                costs=trace['costs'])
+
+
+def group(rows, meta):
+    expected = [r for r in rows if r['expected']]
+    valid = [r for r in expected if not r['unserved'] and not r['preempted']]
+    strict = [r for r in valid if r['g2']]
+    times = _stats(r['audible_ms'] for r in strict)
+    n = meta['accepted_answers']
+    faults = {k:sum(bool(r[k]) for r in rows) for k in ('cancelled','preempted','unserved',
+              'missing_receiver','false_end','word_loss','barge_in','duplicate')}
+    confidence = times['n'] >= meta['min_g2'] and len(rows) == len(meta['records'])
+    costs = {k:[r['costs'][k] for r in rows if k in r['costs']] for k in COSTS}
+    return dict(rows=len(rows), expected=n, available=sum(r['audible_ms'] is not None for r in valid),
+                missing=len(meta['records'])-len(rows), quality_verified=sum(r['quality'] is True for r in rows),
+                quality_failed=sum(r['quality'] is False for r in rows), faults=faults,
+                cancelled=sum(r['cancelled'] for r in rows),
+                sources={k:sum(r['source']==k for r in expected) for k in (*SOURCES,'unknown')},
+                reasons=dict(sum((Counter(r['reasons']) for r in rows),Counter())),
+                costs={k:dict(n=len(v),value=max(v) if k.endswith('_peak_mib') else sum(v)) for k,v in costs.items() if v},
+                g2=times,g2_fraction=round(len(strict)/n,5),g2_target=(
+                    'не доказана' if not confidence else 'выполнена'
+                    if times['median_ms'] <= 300 and times['p95_ms'] <= 500 else 'не выполнена'),
+                metrics={k:_stats(r[k] for r in (expected if k=='internal_ms' else valid)) for k in
+                    ('audible_ms','internal_ms','detection_ms','asr_ms','qwen_ms','piper_ms','queue_ms',
+                     'check_ms','delivery_ms','residual_ms')},
+                omitted=[dict(id=r['id'],attempt=r['attempt'],profile=r['profile'],reason=(
+                    'no_receiver' if r['missing_receiver'] else 'unserved' if r['unserved'] else 'interruption'
+                    if r['preempted'] else 'missing_time')) for r in expected if r['audible_ms'] is None
+                    or r['unserved'] or r['preempted']])
+
+
+def compare(left,right,metric):
+    def usable(rows):
+        return {r['id']:r[metric] for r in rows if r['expected'] and r[metric] is not None and r[metric]>=0
+                and (metric=='internal_ms' or not r['unserved'])}
+    a,b = usable(left),usable(right)
+    paired = sorted(set(a) & set(b))
+    left_ms,right_ms = (_stats(sample[k] for k in paired) for sample in (a,b))
+    return dict(n=len(paired),unpaired=sorted(set(a)^set(b)),a=left_ms,b=right_ms,
+                median_delta=round(left_ms['median_ms']-right_ms['median_ms'],3) if paired else None,
+                p95_delta=round(left_ms['p95_ms']-right_ms['p95_ms'],3) if paired else None)
+
+
+def assemble(meta, records):
+    reference = {r['id']:r for r in meta['records']}
+    rows=defaultdict(list)
+    seen=set()
+    cold=[]
+    for trace in records:
+        key=trace['channel'],trace['load'],trace['variant']
+        if key[0] not in CHANNELS or key[1] not in LOADS or key[2] not in tuple(MODES):
+            raise ValueError('Неизвестный режим замера')
+        row=measure(trace,reference[trace['id']])
+        if trace['cold']:
+            cold.append(dict(row,channel=key[0],load=key[1],variant=key[2]))
+            continue
+        if (*key,row['id']) in seen:
+            raise ValueError('Повтор измерения той же записи')
+        seen.add((*key,row['id']))
+        rows[key].append(row)
+    result=[]
+    for channel in CHANNELS:
+        for load in LOADS:
+            modes={v:rows[channel,load,v] for v in MODES}
+            groups={v:group(modes[v],meta) for v in MODES}
+            pairs={pair:{name:compare(modes[pair[0]],modes[pair[1]],metric) for name,metric
+                         in [('internal','internal_ms'),('audible','audible_ms')]} for pair in PAIRS}
+            ready=all(not g['missing'] and g['quality_verified']==g['rows'] and not g['quality_failed']
+                      and g['available']==g['expected'] and not any(g['faults'][k] for k in
+                          ('missing_receiver','preempted','word_loss','duplicate')) for g in groups.values())
+            throughput=all(pairs[k]['audible']['n'] and pairs[k]['audible']['median_delta']<0
+                           and pairs[k]['audible']['p95_delta']<=0 for k in ('ДБ','ДЕ'))
+            original={r['id'] for r in modes['Б'] if r['false_end']}
+            no_new=all(r['id'] in original for v in ('Г','Д','Е') for r in modes[v] if r['false_end'])
+            bb=pairs['БА']['internal']
+            base=bb['n']==meta['accepted_answers'] and bb['p95_delta']<=200
+            result.append(dict(channel=channel,load=load,groups=groups,comparison=pairs,
+                               internal_goal=base,assessed_observations=ready,full_effect=bool(
+                                ready and throughput and no_new and base and groups['Д']['g2_target']=='выполнена'),
+                               measurements=modes))
+    return dict(groups=result,cold=cold)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('manifest',type=Path)
+    parser.add_argument('traces',nargs='*',type=Path)
+    opt=parser.parse_args()
+    meta=corpus(opt.manifest)
+    records=(json.loads(line) for path in opt.traces for line in path.read_text().splitlines() if line.strip())
+    print(json.dumps(assemble(meta,records),ensure_ascii=False,allow_nan=False))
+
+
+if __name__=='__main__':
+    main()
