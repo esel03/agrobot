@@ -44,8 +44,8 @@ def _index(snapshot):
                 or turn['turn_id'] in turns or not isinstance(turn['text'], str)):
             raise ValueError('invalid transcript')
         turns[turn['turn_id']] = turn
-    if len({t['number'] for t in turns.values()}) != len(turns):
-        raise ValueError('ambiguous transcript')
+    if [t['number'] for t in turns.values()] != list(range(1, len(turns)+1)):
+        raise ValueError('incomplete transcript')
     return turns
 
 
@@ -55,6 +55,40 @@ def _quote(turns, proof):
     if any(not _same(v, proof.get(k)) for k, v in expected.items()) or _COMMAND.search(t['text']):
         raise ValueError('unproven quote')
     return t
+
+
+def _exact_group(change, snapshot, turns, yes, events):
+    """The actual receipt binds ONE question generation and the entire allowed set."""
+    fields = events[0]['fields']
+    if (type(fields) is not list or not fields or not yes.get('question_id') or not yes.get('response_id')
+            or any(not _same(d.get('turn_number'), events[0]['turn_number']) for d in events)):
+        return False
+    v2 = snapshot.get('evidence_version', 1) == 2
+    if v2 or 'generation' in yes or any('generation' in d for d in events):
+        generation = yes.get('generation')
+        if (type(generation) is not int or generation < 0
+                or any(not _same(d.get('generation'), generation) for d in events)
+                or encode(yes.get('fields')) != encode(fields)):
+            return False
+    positions = set()
+    for f in fields:
+        if (type(f) is not dict or set(f) != {'field','item_id','unit','version','value'}
+                or type(f['version']) is not int or f['version'] < 0
+                or f['field'] in positions or not _same(f['item_id'],change['item_id'])):
+            return False
+        positions.add(f['field'])
+        matches = [c for c in snapshot['changes'] if all(_same(c.get(k),v) for k,v in f.items())]
+        if len(matches) != 1:
+            return False
+        other = matches[0]
+        if _quote(turns,other['source'])['number'] > events[0]['turn_number']:
+            return False
+        if v2 and other['status'] != 'superseded' and encode(other.get('confirmation')) != encode(yes):
+            return False
+    if v2 and len(positions) > 1 and not any(
+            positions <= set(group) for group in snapshot.get('confirmation_groups', [])):
+        return False
+    return True
 
 
 def _confirmed(change, snapshot, turns):
@@ -72,6 +106,8 @@ def _confirmed(change, snapshot, turns):
     if (last['turn_number'] != answer['number'] - 1 or last['turn_number'] < change['source']['number']
             or not last['text'] or events[0]['text'] != last['text'] or events[0]['fields'] != last['fields']):
         return False
+    if not _exact_group(change, snapshot, turns, yes, events):
+        return False
     return any(all(_same(f.get(k), change[k]) for k in ('field', 'item_id', 'value', 'unit', 'version'))
                for f in last['fields'])
 
@@ -81,7 +117,9 @@ def verify(snapshot):
     turns, specs = _index(snapshot), dict(_specs(snapshot['schema']))
     validate_card(snapshot['schema'], snapshot['initial_card'])
     validate_card(snapshot['schema'], snapshot['card'])
-    rows, prior = [], {}
+    rows, prior, history = [], {}, {}
+    if type(snapshot.get('evidence_version', 1)) is not int or snapshot.get('evidence_version',1) not in (1,2):
+        raise ValueError('unknown evidence version')
     for original in snapshot['changes']:
         c = deepcopy(original)
         path, item = c['field'], c['item_id']
@@ -97,11 +135,33 @@ def verify(snapshot):
             t = _quote(turns, c['source'])
             if _UNCERTAIN.search(t['text']):
                 continue
-            value = normalized(spec, c['source']['quote'], prior=prior.get(addr, c.get('previous')),
-                               correction=bool(_CORRECTION.search(t['text'])))
+            previous = prior.get(addr, c.get('previous'))
+            correction = bool(_CORRECTION.search(t['text']))
+            if snapshot.get('evidence_version') == 2:
+                target = c.get('replaces_version')
+                evidence = c.get('unit_source')
+                if target is not None:
+                    old = history.get(addr)
+                    if (not old or not _same(old['version'],target) or target >= c['version']
+                            or old['status'] != 'superseded' or old['source']['number'] > t['number']
+                            or old['source']['number'] == t['number'] and old['source']['end'] > c['source']['start']):
+                        continue
+                    correction = True
+                # A bare number inherits a unit only from the same verified row, never from a template.
+                if evidence or (spec.get('unit') and normalized(spec,c['source']['quote']) is None):
+                    if target is None or not evidence:
+                        continue
+                    reference = old.get('unit_source') or old['source']
+                    if encode(reference) != encode(evidence):
+                        continue
+                    _quote(turns, evidence)
+                    if normalized(spec,evidence['quote']) is None:
+                        continue
+            value = normalized(spec, c['source']['quote'], prior=previous, correction=correction)
             if not _same(value, c['value']):
                 continue
             prior[addr] = value
+            history[addr] = c
             if c['status'] == 'superseded':
                 c['decision'] = 'superseded'
             elif needs_spoken(spec) and not _confirmed(c, snapshot, turns):
@@ -305,6 +365,10 @@ def _summarize(snapshot, review, *, current=None, projection=None, owner=None, a
                                confirmed_at=datetime.now(timezone.utc).isoformat(),
                                source=dict(c['source'], attempt_id=attempt, dual=True), reason=None,
                                clarifications=0, history=history, verification=c.get('confirmation'))
+            if c.get('unit_source'):
+                facts[addr]['unit_source'] = deepcopy(c['unit_source'])
+            if c.get('replaces_version') is not None:
+                facts[addr]['replaces_version'] = c['replaces_version']
         row[key] = value
     checked = validate_card(snapshot['schema'], card)
     if projection is not None:
