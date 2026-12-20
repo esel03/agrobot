@@ -369,6 +369,63 @@ def _answer(backend, brief, text, history, decision, stop, *, offer=None):
     return answer
 
 
+def _synthesize(model,text,target,profile):
+    from piper_tts.config import SynthesisConfig
+    model.synthesize_wav(text, target, syn_config=SynthesisConfig(
+                        noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.20))
+
+
+class _PreviewVoice:
+    # Called only by the single bounded background synthesis slot. The live
+    # renderer never waits for this Piper instance, even on cancellation.
+    def __init__(self, studio, profile):
+        from copy import deepcopy
+        self.studio,self.profile=studio,deepcopy(profile)
+        self.name=profile['voice']
+        self.sample_rate=studio._voices[self.name][0].config.sample_rate
+
+    @property
+    def voice_key(self):
+        from .dual import digest
+        return digest(['Piper',self.studio._voice_files[self.name][1:],self.profile,
+                       self.sample_rate,'s16le-mono',_synthesize.__code__.co_code.hex()])
+
+    def __call__(self,text,stop):
+        if stop.is_set():
+            return None
+        text=_text(text,300)
+        store=self.studio._spares
+        if self.name not in store:
+            from piper_tts import PiperVoice
+            path,weights,config=self.studio._voice_files[self.name]
+            with path.open('rb') as f:
+                if hashlib.file_digest(f,'sha256').hexdigest()!=weights:
+                    raise StudioUnavailable
+            if hashlib.sha256(Path(str(path)+'.json').read_bytes()).hexdigest()!=config:
+                raise StudioUnavailable
+            store.clear()
+            store[self.name]=PiperVoice.load(str(path))
+        if stop.is_set():
+            return None
+        with io.BytesIO() as data:
+            with wave.open(data,'wb') as target:
+                _synthesize(store[self.name],text,target,self.profile)
+            if stop.is_set():
+                return None
+            data.seek(0)
+            with wave.open(data,'rb') as src:
+                if (src.getnchannels(),src.getsampwidth(),src.getframerate())!=(1,2,self.sample_rate):
+                    raise StudioUnavailable
+                return src.readframes(src.getnframes())
+
+    def wav(self,pcm):
+        with io.BytesIO() as data:
+            with wave.open(data,'wb') as stream:
+                stream.setparams((1,2,self.sample_rate,0,'NONE',''))
+                stream.writeframes(pcm)
+            return data.getvalue()
+
+
 class LocalStudio:
     """Прямые локальные движки. Загрузка только на старте доверенного процесса."""
 
@@ -388,6 +445,8 @@ class LocalStudio:
         self._foreground = 0
         self._llm = None
         self._voices = {}
+        self._voice_files = {}
+        self._spares = {}
         if qwen_path is not None:
             self._llm = LocalLLM(load_qwen(Path(qwen_path).resolve(strict=True), gpu_layers=-1))
             if not self._llm.capabilities()['available']:
@@ -423,10 +482,14 @@ class LocalStudio:
             if any(expected == record[2] for record in self._voices.values()):
                 raise ValueError('Нужны разные модели для разных голосов')
             self._voices[_text(label, 100)] = (PiperVoice.load(str(path)), Lock(), expected)
+            self._voice_files[label] = path,expected,config_sha
 
     def capabilities(self):
         return dict(llm=self._llm is not None, asr=bool(self._workers), asr_workers=self._workers, tts=bool(self._voices),
                     voices=list(self._voices), operations=False, dial=False)
+
+    def preview_voice(self, profile):
+        return _PreviewVoice(self,profile)
 
     def speed_capabilities(self):
         return dict(partial=bool(self._workers and (self._prefix is not None or self._prefix_path)),
@@ -555,13 +618,11 @@ class LocalStudio:
                 and re.search(r'₽|\bрубл[а-яё]*\b|\bруб[./]|за тонну.*\d', text, re.I)):
             raise ValueError('text: цены кампании озвучиваются только по подтверждённой ссылке')
         try:
-            from piper_tts.config import SynthesisConfig
             model, exclusive, digest = self._voices[profile['voice']]
             with exclusive, io.BytesIO() as data:
                 with wave.open(data, 'wb') as target:
                     start = time.monotonic_ns()
-                    model.synthesize_wav(text, target, syn_config=SynthesisConfig(
-                        noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.20))
+                    _synthesize(model,text,target,profile)
                     end = time.monotonic_ns()
                 wav = data.getvalue()
                 if len(wav) <= 44:

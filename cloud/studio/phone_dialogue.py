@@ -271,6 +271,18 @@ class PhoneDialogue:
             grant = studio.prices.confirm(service, cid, preview['token'], True, self.session)
             self._approval = grant['price_approval']
 
+        self._spare=None
+        self.prime()
+
+    def prime(self):
+        if (self.individual is not None and self.speed.enabled and self.speed.budget
+                and (self.speed.flags.get('plan') or self.speed.flags.get('audio'))):
+            from agrobot.speed_draft import prime
+            if self._spare is None:
+                self._spare=self.studio.preview_voice(self.view['profile'])
+            self.speed.synth=self._spare
+            prime(self.speed,self.individual,self._spare,self.view['blocks']['dialogue'])
+
     def _reset_playback(self):
         self._flush_id += 1
         self._guard_token = None
@@ -280,9 +292,11 @@ class PhoneDialogue:
     def speed_context(self):
         from agrobot.dual import digest
         d = self.individual
+        from agrobot.speed_draft import state
         return dict(publication=digest(self.view), history=digest(self._history),
+                    draft=state(d,self.view['blocks']['dialogue']),
                     plan=d.scope['plan'] if d else None,
-                    queue=d.queue_version if d else None, card=digest(d.card) if d else None,
+                    card=digest(d.card) if d else None,
                     voice=self.studio._voices[self.view['profile']['voice']][2])
 
     def prefix(self,turn,number,wav):
@@ -911,7 +925,19 @@ class PhoneDialogue:
                 continue
             # This exception to the public price-text restriction is internal and
             # limited to a readback from a scoped quote or an approved prior value.
-            if self.individual.authorizes_price(q):
+            from agrobot.speed_draft import take
+            choice=take(self.speed,self.individual,text,self.view['blocks']['dialogue'])
+            self._speed_choice=None
+            if (choice and choice.text==q['text'] and choice.audio and self._spare
+                    and not re.search(r'₽|\bрубл[а-яё]*\b|\bруб[./]|за тонну.*\d|Свободных единиц|По данным склада',
+                                      q['text'],re.I)):
+                self._speed_choice=choice
+                wav=self._spare.wav(choice.audio)
+                self._said=q['text']
+                self._current()
+                if self._synthetic_observer:
+                    self._synthetic_observer(q['text'])
+            elif self.individual.authorizes_price(q):
                 mid = self.view['manager_id']
                 wav = self.studio.voice_result(self.service, mid, campaign_id=self.cid, text=q['text'],
                     config_version=self.config_version, version=self.service.manager(mid)['version'],
@@ -927,6 +953,7 @@ class PhoneDialogue:
             if self.individual.selected != q:
                 raise Conflict('Вопрос отменён')
             self._outgoing = q['id']
+            self.prime()
             self.last_kind, self.last_origin = 'collection', 'card'
             self.last_count = len(q['fields'])
             return wav, False
@@ -939,6 +966,8 @@ class PhoneDialogue:
     def reviewed_turn(self, text):
         self._outgoing = self._playback = None
         if self._guard_turn is not None:
+            from agrobot.speed_draft import capture
+            capture(self.speed,self.individual,self.view['blocks']['dialogue'])
             self.individual.final(text,turn_id=str(self._guard_turn),revision=self._stream_rev)
         else:
             self.individual.final(text)
@@ -953,7 +982,13 @@ class PhoneDialogue:
                 self._current()
                 wav = self._speak(reply)
                 self._outgoing = self.individual.stage_free(reply)
-            except ValueError:
+            except ValueError as exc:
+                if self.speed.enabled or self.speed._mark:
+                    reason=str(exc)
+                    if reason not in ('unapproved_free_response','free_response_denied',
+                                      'invalid_free_response','free_response_unavailable'):
+                        reason='generation_failed'
+                    self.speed.note('miss',reason=reason)
                 return self.goodbye(), True
             self.last_origin, self.last_kind, self.last_count = 'qwen', 'dialogue', 0
             return wav, False

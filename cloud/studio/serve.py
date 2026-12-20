@@ -63,7 +63,7 @@ change('qwen_schedule.py','SLOTS = 12','SLOTS = '+str(slots))
 change('qwen.py',"MODEL = 'Qwen3-4B-Q4_K_M'",'MODEL = '+repr(model_name))
 change('qwen.py',"WEIGHTS = '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'",'WEIGHTS = '+repr(digest))
 change('api_studio.py','model.synthesize_wav(text, target, syn_config=SynthesisConfig(\n                        noise_scale=0.0, noise_w_scale=0.0, sentence_silence=0.20))',
-       'from .phone_pronunciation import speak_wav\n                    speak_wav(model, text, target, profile)')
+       'from .phone_pronunciation import speak_wav\n    speak_wav(model, text, target, profile)')
 change('api_studio_prices.py', 'from threading import RLock', 'from threading import RLock\nfrom .phone_rephrase import price_readback')
 change('api_studio_prices.py','def voice(self, service, cid, price_approval, request_id, studio_session=None):',
        'def voice(self, service, cid, price_approval, request_id, studio_session=None, *, repeat=0):')

@@ -352,7 +352,9 @@ class Duplex:
                                         and getattr(self,'was_speech',False) and self.session._stream_turn)
                             if measured:
                                 tags=dict(turn=self.session._stream_turn,source='regular',
-                                    generation=self.sent_epoch,candidate=uuid4().hex)
+                                    generation=self.sent_epoch,candidate=uuid4().hex,
+                                    response_id=(self.session._playback.response
+                                                 if self.session._playback else uuid4().hex))
                                 self.speed.note('authorized',**tags)
                             sock.sendall(PCM_HEADER+part)
                             if measured:

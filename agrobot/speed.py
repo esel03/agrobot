@@ -21,7 +21,10 @@ class Speed:
         self._dual, self._campaign, self._channel = dual, campaign, channel
         self._identity = digest([campaign,channel,identity])
         self._caps = dict(capabilities)
-        self._limits = dict(limits or {})
+        from .speed_draft import limits as validated
+        self.budget = validated({} if limits is None else limits)
+        self.map = {}
+        self.map_state = self.before_map = self.synth = self.selected = None
         self._turn = self._last = self._final = self._stable = self._permit = None
         self._finished = set()
         self._rev = self._chunk = -1
@@ -138,8 +141,12 @@ class Speed:
 
     def invalidate(self,reason='interrupt'):
         with self.lock:
+            from .speed_draft import clear_map
             self._release(reason)
             self._drop(reason)
+            self.before_map=self.selected=None
+            if reason not in ('new_speech',):
+                clear_map(self)
             if self._turn is not None:
                 self._finished.add(self._turn)
             self._turn = self._last = self._final = None
@@ -153,13 +160,21 @@ class Speed:
             self._tries += 1
             if current() is not True or self._turn != turn:
                 return None
-            if choice is not None:
+            if choice is not None and (choice is not self.selected or self.mode!='active'
+                        or choice.expires<=monotonic_ns() or not choice.valid()):
+                self.note('miss',reason='choice_changed')
+                self.selected=None
                 return None
             token = uuid4().hex
             tags = dict(candidate=uuid4().hex, response_id=response_id, generation=generation,source='regular')
+            if choice is not None:
+                tags.update(candidate=choice.candidate,source=choice.source)
+            self.selected=None
             self._answers.add(response_id)
             self._permit = dict(token=token,tags=tags,first=False,started=False,
-                                expires=monotonic_ns()+30_000_000_000)
+                                expires=monotonic_ns()+30_000_000_000,
+                                until=choice.expires if choice else None,
+                                current=choice.valid if choice else None)
             self.note('authorized',**tags)
             return token
 
@@ -169,7 +184,9 @@ class Speed:
             p = self._permit
             if not p or token!=p['token'] or self._closed:
                 return False
-            if monotonic_ns()>p['expires'] or current() is not True or p is not self._permit:
+            stale = (not p['first'] and p['current'] and
+                     (monotonic_ns()>=p['until'] or not p['current']()))
+            if stale or monotonic_ns()>p['expires'] or current() is not True or p is not self._permit:
                 if p is self._permit:
                     if p['first']:
                         self.invalidate('interrupted')
