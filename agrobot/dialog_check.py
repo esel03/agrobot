@@ -2,7 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from threading import BoundedSemaphore
 from time import monotonic
 from uuid import uuid4
@@ -101,6 +101,7 @@ class DialogCheckSession:
         self._turns = {}
         self._candidate_versions = set()
         self._clarifications = {}
+        self._outcomes = []
         self._closed = False
 
     def queued(self, turn, rows):
@@ -113,8 +114,8 @@ class DialogCheckSession:
                 and all(v in self._candidate_versions for v in range(before + 1, after + 1)))
 
     def _owned(self, view):
-        state = view['facts_state']
-        return (all(view.get(k) == v for k, v in self._scope.items())
+        state = view.get('facts_state') if isinstance(view, dict) else None
+        return (isinstance(state, dict) and all(view.get(k) == v for k, v in self._scope.items())
                 and all(state.get(k, v if k == 'owner_id' else None) == v for k, v in self._scope.items()))
 
     def _status(self, job, view):
@@ -156,6 +157,8 @@ class DialogCheckSession:
             return dict(allowed=False, reason='filter_error')
 
     def _outbound(self, job, reason, outcome):
+        self._outcomes.append(dict(asdict(job.request.address), purpose=job.purpose,
+                                   reason=reason, outcome=outcome))
         self._publish(dict(self._scope, kind='outbound', request_id=job.key, mode=job.mode,
             filter_version=data_policy.FILTER_VERSION, purpose=job.purpose, allowed=job.sent,
             reason=reason, outcome=outcome))
@@ -411,7 +414,7 @@ class DialogCheckSession:
                 self._late[job.key] = job.request, job.options
         # Bound calls have one durable attempt_finished, with operations at hangup.
         if not publish_result:
-            return
+            return dict(view, dialogue_checks=self._outcomes.copy())
         result = fact_result(view['facts_state'], schema=view['schema'], funnel=view['funnel'], context=view['context'])
         self._publish(dict(self._scope, kind='post_call', result=result, consent=deepcopy(view.get('consent')),
                            operations=deepcopy(view['operations']), plan_version=view['plan_version']))

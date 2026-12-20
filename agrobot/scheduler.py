@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from .commands import _contact, _id, blocked, utc
 from .delivery import _integer, _utc, _version, calculate_timing
+from .finish_identity import _same_payload
 from .funnel import _CALLBACKS
 from .promises import confirmed_revision, prioritize
 from .resources import availability, close_places, owns
@@ -104,27 +105,43 @@ def _with_release(facts, snapshot):
 
 
 def promise_bounds(db, job, card, params):
-    # Повтор имеет собственную версию плана, но сохраняет историю карточки.
-    event = db.execute('''SELECT request FROM attempt_events
-                          WHERE kind='create_job' AND outcome='applied' AND run=?
-                            AND json_extract(request,'$.payload.job_id')=?
-                            AND json_extract(request,'$.payload.contact_id')=?
-                            AND json_extract(request,'$.payload.plan_version')=?
-                          ORDER BY version DESC, rowid DESC LIMIT 1''',
-                       (job['run'], job['job_id'], job['contact_id'], job['plan_version'])).fetchone()
-    payload = json.loads(event['request'])['payload'] if event else {}
+    # У преемника источник — зафиксированное решение, не команда create_job
+    # родителя и не изменяемая карточка. Сам retry обещание не наследует.
+    result = db.execute('''SELECT e.request FROM post_call_results p JOIN attempt_events e
+                           USING(run,attempt_id,event_id) WHERE p.run=? AND p.next_job_id=? AND p.contact_id=?
+                           AND e.kind='result_applied' AND e.outcome='applied' ''',
+                        (job['run'], job['job_id'], job['contact_id'])).fetchone()
+    if result:
+        payload = json.loads(result['request'])['plan_ref']
+    else:
+        event = db.execute('''SELECT request FROM attempt_events
+                              WHERE kind='create_job' AND outcome='applied' AND run=?
+                                AND json_extract(request,'$.payload.job_id')=?
+                                AND json_extract(request,'$.payload.contact_id')=?
+                                AND json_extract(request,'$.payload.plan_version')=?
+                              ORDER BY version DESC, rowid DESC LIMIT 1''',
+                           (job['run'], job['job_id'], job['contact_id'], job['plan_version'])).fetchone()
+        payload = json.loads(event['request'])['payload'] if event else {}
     if job['basis'] not in _CALLBACKS and payload.get('basis') not in _CALLBACKS:
         return {}
-    proof = _verified_agreement(payload, job, card, params)
+    proof = _verified_agreement(payload, job, card, params, finalized=result is not None)
     return dict(promised_at=_time(job['due_at']) if proof is not None else None,
                 time_agreement=proof)
 
 
-def _verified_agreement(payload, job, card, params):
+def _verified_agreement(payload, job, card, params, *, finalized=False):
     proof = card.get('time_agreement')
     # После снятия плана позднее событие сверяем с историей, а не с активным слотом.
     reviewed = job['state'] == 'dispatched' and card.get('action') == 'manager_review'
     if not isinstance(proof, dict) or (not reviewed and card.get('callback_at') != job['due_at']):
+        return None
+    if finalized:
+        # T, D и ссылки проверены при применении с учётом TIME на тот момент.
+        # Текущие ограничения calculate_timing может ужесточить, но не продлить D.
+        fields = ('job_id', 'plan_version', 'basis', 'due_at')
+        if (all(_same_payload(payload.get(k), job[k]) for k in fields)
+                and _same_payload(payload.get('time_agreement'), proof) and proof.get('T') == job['due_at']):
+            return proof
         return None
     agreement = payload.get('agreement')
     if not isinstance(agreement, dict) or payload.get('basis') != job['basis']:

@@ -505,6 +505,10 @@ class AriAdapter:
         if any(frame[k] != event[k] for k in event if k in frame):
             return
         event.update(status=status or 'unknown', occurred_at=frame.get('timestamp'))
+        if status == 'line_ended':
+            reason = frame.get('end_reason', frame.get('cause_txt'))
+            if _id(reason):
+                event['end_reason'] = reason
         if any(frame[k] != event[k] for k in ('status', 'occurred_at') if k in frame):
             event['status'] = 'unknown'
         raw = json.dumps(frame, sort_keys=True, allow_nan=False, separators=(',', ':'))

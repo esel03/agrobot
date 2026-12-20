@@ -6,6 +6,7 @@
 
 import json
 import re
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from .attempts import AttemptStore, _ENDED, _attempt_disputed, _authorized
 from .commands import _id, forbidden, utc
 from .delivery import validate_time
 from .operations import OperationStore
+from .question_session import QuestionSession
 from .reconciliation_deadlines import asr_deadline, reservation_deadline
 from .refusals import RefusalStore
 from .scheduler import _owner_time, run_policy
@@ -22,6 +24,8 @@ from .storage import begin_write, handoff
 
 _KEY = ('job_id', 'reservation_id', 'admission_version', 'claim_version')
 _ADDRESS = ('session_id', 'turn_id', 'playback_epoch')
+_SESSION = ('attempt_id', 'session_id', 'line_id')
+_MATERIALS = ('recording_ref', 'transcript_ref', 'delivery_ref')
 _VERIFIED = ('received', 'no_speech', 'not_connected')
 _MS = timedelta(milliseconds=1)
 
@@ -40,6 +44,13 @@ def _scope(row):
 
 def _key(row):
     return dict(scope=_scope(row), **{k: row[k] for k in _KEY})
+
+
+def _binding(row):
+    return dict(_scope(row), contact_id=row['contact_id'], reservation_version=row['admission_version'],
+                attempt_id=row['attempt_id'], line_id=row['line_id'], call_id=row['call_id'],
+                session_id=row['media_session_id'] or row['call_id'], dispatch_id=row['dispatch_id'],
+                plan_version=row['snapshot'].get('plan_version'), snapshot_id=row['snapshot'].get('snapshot_id'))
 
 
 def _settings(db, run):
@@ -201,6 +212,98 @@ def _check_asr(row, settings, now):
     row['asr'] = result
 
 
+def _capture_key(row):
+    return 'dialogue:' + json.dumps([row['call_id'], row['media_session_id'] or row['call_id']])
+
+
+def _fact_version(state, expected):
+    if (type(state) is not dict or not all(k in state for k in ('campaign_id', 'contact_id', *_SESSION))
+            or not _consistent(state, expected) or not _number(state.get('version'))
+            or type(state.get('facts')) is not dict or type(state.get('card')) is not dict
+            or type(state.get('questions')) is not list or type(state.get('lot_bindings', [])) is not list
+            or type(state.get('events', {})) is not dict):
+        raise ValueError('Неверная привязка или версия фактов')
+    # Восстановленная история вправе ссылаться на прежнюю попытку того же контакта.
+    contact = {k: expected[k] for k in ('owner_id', 'campaign_id', 'contact_id')}
+    for records in (state.get('events', {}).values(), state.get('lot_bindings', ()), state['questions']):
+        for item in records:
+            if type(item) is not dict or not _consistent(item, contact):
+                raise ValueError('Чужая история контакта')
+            if item.get('attempt_id') == expected['attempt_id'] and not _consistent(item, expected):
+                raise ValueError('Чужое свидетельство сессии')
+    return state['version']
+
+
+def _evidence(row, view, snapshot):
+    # У контакта в SQLite числовой ключ, у фактов и очереди вопросов — строковый.
+    expected = dict(_key(row), **_binding(row), manager_id=row['snapshot'].get('manager_id'))
+    expected['contact_id'] = str(row['contact_id'])
+    if (type(view) is not dict or not all(k in view for k in _SESSION)
+            or not _consistent(view, expected)):
+        raise ValueError('Чужая сессия диалога')
+    queue = None
+    if snapshot is not None:
+        if (snapshot.contact != (row['owner_id'], row['campaign_id'], expected['contact_id'])
+                or snapshot.address != tuple(expected[k] for k in _SESSION)):
+            raise ValueError('Чужая очередь вопросов')
+        queue = asdict(snapshot.state)
+
+    state = view.get('facts_state')
+    version = view.get('card_version')
+    if state is not None:
+        version = _fact_version(state, expected)
+        if not _consistent(view, {'card_version': version}):
+            raise ValueError('Расхождение версий карточки')
+    checks = view.get('dialogue_checks', [])
+    if (version is not None and not _number(version)
+            or any(view.get(k) is not None and not _id(view[k]) for k in (*_MATERIALS, 'timezone', 'callback_at'))
+            or type(view.get('busy_reported', False)) is not bool
+            or type(view.get('time_proposals', [])) is not list
+            or view.get('time_agreement') is not None and type(view['time_agreement']) is not dict
+            or type(checks) is not list or any(type(c) is not dict or not _consistent(c, expected) for c in checks)):
+        raise ValueError('Неверные свидетельства диалога')
+    # Не переносим разрешения, текущие операции или готовое решение из рабочего view.
+    evidence = {k: view[k] for k in (*_MATERIALS, 'timezone', 'busy_reported', 'busy_source',
+                'evening_request', 'time_proposals', 'time_agreement', 'callback_at', 'dialogue_checks') if k in view}
+    return dict(evidence, card_version=version, facts_state=state, question_state=queue)
+
+
+def capture(db, actor, key, *, view, questions):
+    """Зафиксировать диалог один раз до input_closed, не закрывая линию и не ставя работу."""
+    if not _valid_key(actor, key):
+        return forbidden()
+    if questions is not None and not isinstance(questions, QuestionSession):
+        return dict(outcome='invalid')
+    # Не ждать блокировки очереди под блокировкой писателя SQLite.
+    snapshot = questions.snapshot() if questions is not None else None
+    store = AttemptStore(db, _now)
+    with handoff, db:
+        begin_write(db)
+        run = store._run(key['scope'])
+        row = run and _load(db, run, key)
+        if (not row or not _current(row) or not row['call_id'] or row['status'] != 'answered'
+                or not _consistent(key, _binding(row)) or not _consistent(actor, _binding(row))):
+            return forbidden()
+        # У привязанного Media именно подтверждение конца может инициировать закрытие входа.
+        if (row['input_closed'] or row['packet'] or row['voice_drained_at']
+                or row['ended_at'] and not row['media_session_id']):
+            return dict(outcome='late')
+        name = _capture_key(row)
+        prior = store._prior(run, name)
+        stamp = prior['occurred_at'] if prior else utc(_now())
+        try:
+            event = dict(_key(row), **_binding(row), kind='dialogue_captured', occurred_at=stamp,
+                         evidence=_evidence(row, view, snapshot))
+            request = json.dumps(event, sort_keys=True, allow_nan=False)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            return dict(outcome='invalid')
+        if prior:
+            if prior['request'] != request:
+                return dict(outcome='conflict')
+            return {k: prior[k] for k in ('outcome', 'version', 'event_id')}
+        return store._record(run, event['kind'], 'applied', name, request, stamp, row['attempt_id'], row['line_id'])
+
+
 def _packet(db, row):
     scope = _scope(row)
     snapshot = row['snapshot']
@@ -210,18 +313,48 @@ def _packet(db, row):
         ops = OperationStore(db).at_hangup(scope, dict(scope, attempt_id=row['attempt_id']))
         if not isinstance(ops, list):
             raise ValueError('Не подтверждена принадлежность операций вызову')
+    # При обратной доставке исхода и отбоя причина всё равно принадлежит первому
+    # принятому концу этой линии, а не событию, которое запустило сборку пакета.
+    end = db.execute('''SELECT event_id,request FROM attempt_events WHERE run=:run AND attempt_id=:attempt_id
+        AND line_id=:line_id AND occurred_at=:ended_at AND kind='on_call_event' AND outcome='applied'
+        AND json_extract(request,'$.status')='line_ended' ''', row).fetchone()
+    reason = end and json.loads(end['request']).get('end_reason')
+    # Финал может прийти уже после конца линии. Тогда в этой транзакции есть
+    # свидетельство запрета, но ещё нет квитанции о его применении.
+    refusal = db.execute('''SELECT reason,applied FROM (
+            SELECT reason,1 AS applied FROM refusals WHERE attempt_id=:attempt_id
+            UNION ALL SELECT json_extract(request,'$.reason'),0 FROM refusal_holds
+            WHERE run=:run AND recipient_id=:recipient_id AND json_extract(request,'$.attempt_id')=:attempt_id
+        ) ORDER BY reason='do_not_call' DESC,applied DESC LIMIT 1''', row).fetchone()
     packet = dict(_key(row), kind='attempt_finished', event_id=uuid4().hex,
                   reservation_version=row['admission_version'], contact_id=row['contact_id'],
                   manager_id=snapshot.get('manager_id'), snapshot_id=snapshot.get('snapshot_id'),
                   plan_version=snapshot.get('plan_version'), attempt_id=row['attempt_id'],
                   line_id=row['line_id'], call_id=row['call_id'], started_at=row['started_at'],
                   ended_at=row['ended_at'], technical_status=row['status'],
-                  recording_ref=None, transcript_ref=None, operations=ops,
+                  end_event_id=end and end['event_id'], end_reason=reason if _id(reason) else None,
+                  session_id=row['media_session_id'] or closed.get('session_id'),
+                  recording_ref=None, transcript_ref=None, delivery_ref=None, operations=ops,
+                  tool_refs=[ref for op in ops for ref in op['tool_refs']],
+                  card_version=None, facts_state=None, question_state=None, dialogue_checks=[],
+                  refusal_status='refused_' + refusal['reason'] if refusal else 'active',
+                  ban_applied=bool(refusal and refusal['applied']),
+                  busy_reported=False, busy_source=None, evening_request=None, time_proposals=[],
+                  time_agreement=None, callback_at=None, timezone=None,
                   last_sequence=closed.get('last_sequence'), input_closed=row['input_closed'],
-                  asr=row['asr'], asr_due_at=row['asr_due_at'],
+                  asr=row['asr'], asr_due_at=row['asr_due_at'], partial_revision=row['partial_revision'],
                   final=row['final'] if row['asr'] == 'received' else None)
+    if row['call_id']:
+        saved = db.execute('''SELECT event_id,request FROM attempt_events WHERE run=:run AND request_key=:name
+            AND attempt_id=:attempt_id AND line_id=:line_id AND kind='dialogue_captured' AND outcome='applied' ''',
+            dict(row, name=_capture_key(row))).fetchone()
+        if saved:
+            event = json.loads(saved['request'])
+            packet.update(event['evidence'], capture_id=saved['event_id'], session_id=event['session_id'])
     missing = 'unavailable' if row['call_id'] else 'not_connected'
-    packet['missing'] = {k: missing for k in ('call_id', 'recording_ref', 'transcript_ref') if packet[k] is None}
+    packet['missing'] = {k: missing for k in ('call_id', *_MATERIALS) if packet[k] is None}
+    if packet['end_reason'] is None:
+        packet['missing']['end_reason'] = 'unavailable'
     return packet
 
 
@@ -234,13 +367,16 @@ def _advance(db, row, settings, now, *, line_event=False):
     if ended or drained:
         resources.return_places(db, row, ended=ended, drained=drained)
     _check_asr(row, settings, now)
-    if (line_event and row['media_session_id'] and not row['input_closed'] and not row['packet']
-            and row['asr'] == 'review'):
-        # A delayed destroy may itself trigger delivery of a final already
-        # accepted by the recognizer. The next poll still uses the original end.
-        row['asr'] = 'waiting'
+    if row['media_session_id'] and not row['input_closed'] and not row['packet'] and row['asr'] == 'review':
+        from .dispatch import input_pending
+        # Отложенный отбой сам инициирует сдачу среза. Опрос не должен обогнать
+        # её, но после перезапуска без владельца действителен исходный срок.
+        if line_event or input_pending(db, row['dispatch_id'], row['asr_due_at']):
+            row['asr'] = 'waiting'
     if ended and row['asr'] in (*_VERIFIED, 'review') and not row['packet']:
-        row.update(packet=_packet(db, row), queued_at=utc(now), background='queued')
+        from .post_call import _accept
+        # Приём, закрытие попытки и _save очереди принадлежат одной транзакции.
+        _accept(db, _scope(row), _packet(db, row), utc(now), generation=row)
     if (ended and not row['claim_returned_at'] and row['resolved'] and row['asr'] in _VERIFIED
             and now >= _time(row['ended_at']) + timedelta(minutes=settings['pause_minutes'])
             and not _attempt_disputed(db, row['attempt_id'])
@@ -483,10 +619,7 @@ def _apply(db, actor, event, received, *, accepted_final=None):
             row = _load(db, run, event)
             if not row or not row['reserved_at'] <= occurred <= received:
                 return forbidden()
-            expected = dict(_scope(row), contact_id=row['contact_id'], reservation_version=row['admission_version'])
-            expected.update({k: row[k] for k in ('attempt_id', 'line_id', 'call_id')})
-            expected.update(session_id=row['media_session_id'] or row['call_id'], dispatch_id=row['dispatch_id'],
-                            plan_version=row['snapshot'].get('plan_version'), snapshot_id=row['snapshot'].get('snapshot_id'))
+            expected = _binding(row)
             if row['media_session_id'] and kind == 'voice_drained' and 'session_id' not in event:
                 return forbidden()
             if (not _consistent(event, expected) or any(row[k] and k not in event

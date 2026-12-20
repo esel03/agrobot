@@ -169,12 +169,12 @@ def _action(ctx, requested, busy):
 def preview(schema, funnel, card, context) -> dict:
     validate_funnel(schema, funnel)
     card = validate_card(schema, card)['card']
-    if not isinstance(context, dict) or context.get('stage') not in funnel['stages']:
+    if not isinstance(context, dict) or (context.get('stage') is not None and context['stage'] not in funnel['stages']):
         raise ValueError('context.stage')
     line = context.get('technical_status')
     if line not in ('answered', 'busy', 'no_answer', 'failed', 'rejected'):
         raise ValueError('context.technical_status')
-    for key in ('mandatory_review', 'retry_allowed', 'silence', 'hangup', 'busy', 'evening_requested'):
+    for key in ('mandatory_review', 'retry_allowed', 'silence', 'hangup', 'busy', 'evening_requested', 'qualify'):
         if key in context and type(context[key]) is not bool:
             raise ValueError(f'context.{key}')
     failures = context.get('failures', 0)
@@ -187,15 +187,19 @@ def preview(schema, funnel, card, context) -> dict:
     if status == 'refused_do_not_call' or (reason is None and status != 'active'):
         reason = status.removeprefix('refused_')
 
-    stage = context['stage']
+    stage = context.get('stage')
     rule = trigger = {}
     busy = False
-    positions_field = funnel.get('positions_field')
-    has_positions = positions_field is not None and bool(card.get(positions_field))
-    if line == 'answered':
+    # Молчание не даёт нового основания даже для правил is_null и empty_array.
+    if line == 'answered' and context.get('qualify', True):
+        positions = card.get(funnel.get('positions_field')) or []
+        has_positions = any(key != 'item_id' and value is not None and value != ''
+                            for row in positions for key, value in row.items())
         rule, busy = _qualification(funnel, card, context, has_positions)
         if not reason or has_positions:
             stage = rule.get('stage', stage)
+        if not reason:
+            trigger = _first(funnel.get('triggers', []), card)
     if reason:
         route = funnel.get('refusal_routes', {}).get(reason, {})
         if reason == 'non_target':
@@ -205,8 +209,6 @@ def preview(schema, funnel, card, context) -> dict:
                     rule_id=route.get('rule_id'), next_action='manager_review',
                     plan=None, reason=reason, urgent=True)
 
-    if line == 'answered':
-        trigger = _first(funnel.get('triggers', []), card)
     action, why, urgent = _action(context, trigger.get('next_action'), busy)
     plan = None
     if action == 'retry':

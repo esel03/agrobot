@@ -6,10 +6,12 @@ from pathlib import Path
 from threading import Lock
 
 from .knowledge import _invalid_number, _unique_object
+from .understanding import choice_form, expand_choice, response_schema
 
 
 MODEL = 'Qwen3-4B-Q4_K_M'
 WEIGHTS = '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
+_OUTPUT_TOKENS = 512
 _loading = Lock()
 _instance = None
 
@@ -24,6 +26,16 @@ def load_qwen(path, *, gpu_layers=0):
         if (path, gpu_layers) != _instance.configuration:
             raise ValueError('another inference configuration is already loaded')
         return _instance
+
+
+def _prompt(request, *, compact=False):
+    system = request['instruction']
+    user = json.dumps({k: v for k, v in request.items() if k != 'instruction'},
+                      ensure_ascii=False, separators=(',', ':') if compact else None)
+    if '<|' in user or '|>' in user:
+        raise ValueError('reserved control tokens')
+    return (f'<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n'
+            '<|im_start|>assistant\n<think>\n\n</think>\n\n').encode()
 
 
 class _Qwen:
@@ -46,12 +58,12 @@ class _Qwen:
         return dict(available=True, model=MODEL, version=WEIGHTS)
 
     def generate_structured(self, request, schema, stop):
-        system = request['instruction']
-        user = json.dumps({k: v for k, v in request.items() if k != 'instruction'}, ensure_ascii=False)
-        if '<|' in user or '|>' in user:
-            raise ValueError('reserved control tokens')
-        prompt = (f'<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n'
-                  '<|im_start|>assistant\n<think>\n\n</think>\n\n')
+        if stop.is_set():
+            return None
+        prompt = _prompt(request)
+        form = None
+        if request.get('task') == 'interpret' and schema == response_schema(request):
+            form = choice_form(request)
         while not stop.is_set():
             if self._lock.acquire(timeout=.02):
                 break
@@ -60,15 +72,34 @@ class _Qwen:
         try:
             if stop.is_set():
                 return None
+            # Pick the representation before inference, never retry a model answer.
+            limit = self._llama.n_ctx() - _OUTPUT_TOKENS
+            if form:
+                tokens = self._llama.tokenize(_prompt(form[0], compact=True), add_bos=False, special=True)
+                if len(tokens) > limit:
+                    form = None
+            if form:
+                schema = form[1]
+            else:
+                if stop.is_set():
+                    return None
+                tokens = self._llama.tokenize(prompt, add_bos=False, special=True)
+                if len(tokens) > limit:
+                    raise ValueError('context overflow')
+            if stop.is_set():
+                return None
             grammar = self._grammar(json.dumps(schema, ensure_ascii=False), verbose=False)
-            tokens = self._llama.tokenize(prompt.encode(), add_bos=False, special=True)
-            if len(tokens) + 512 > self._llama.n_ctx():
-                raise ValueError('context overflow')
-            result = self._llama.create_completion(prompt=tokens, temperature=0, max_tokens=512,
+            if stop.is_set():
+                return None
+            result = self._llama.create_completion(prompt=tokens, temperature=0, max_tokens=_OUTPUT_TOKENS,
                 grammar=grammar, stop=['<|im_end|>'], stopping_criteria=self._criteria([lambda *_: stop.is_set()]))
             item, = result['choices']
-            if not stop.is_set() and item['finish_reason'] == 'stop':
+            if stop.is_set() or item['finish_reason'] != 'stop':
+                return None
+            if not form:
                 return item['text']
+            answer = json.loads(item['text'], object_pairs_hook=_unique_object, parse_constant=_invalid_number)
+            return json.dumps(expand_choice(answer, form), ensure_ascii=False, allow_nan=False)
         finally:
             self._lock.release()
 

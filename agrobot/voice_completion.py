@@ -19,6 +19,7 @@ class VoiceCompletion:
         self.db, self.actor = db, actor.copy()
         self.speech, self.reads = speech, reads
         self.input_sent = False
+        self._draining = False
         self.finished = None
         pipe = speech._pipe
         require(not speech._ended and not pipe.revoked.is_set() and pipe.completion is None, 'inactive_voice')
@@ -56,8 +57,25 @@ class VoiceCompletion:
     def freeze(self, now_ms, last_sequence):
         self.last_sequence = last_sequence
         self._pulse.cancel()
-        unregister_voice(self.db, self.dispatch_id, self.speech._pipe)
         self.finished = asyncio.create_task(self._finish(now_ms))
+        # Снять привязку и при отмене до первого запуска корутины.
+        self.finished.add_done_callback(self._unregister)
+
+    def _unregister(self, task):
+        unregister_voice(self.db, self.dispatch_id, self.speech._pipe)
+
+    def input_pending(self, due_at):
+        # stop() синхронно закрывает диалог до запуска _finish. Затем не ждём
+        # зависшего распознавания: приоритет только у уже принятого финала.
+        if not self._draining:
+            return True
+        speech = self.speech
+        received = speech._final_received_at
+        return (received is not None and received <= due_at and not speech._loss
+                and speech.intact(next(reversed(speech._started.copy()), None)))
+
+    def capture(self, *, view, questions):
+        return completion.capture(self.db, self.actor, self.address, view=view, questions=questions)
 
     def close_input(self):
         """Весь принятый хвост прошёл VAD. Не ждать зависшего STT для фиксации адреса."""
@@ -93,6 +111,7 @@ class VoiceCompletion:
                        revision=revision, text=text)
 
     async def _finish(self, now_ms):
+        self._draining = True
         # Отмена чтения сети не должна задерживать досылку уже принятого звука.
         if self.reads is not None:
             await asyncio.gather(self.speech.finish(now_ms), self.reads.close())

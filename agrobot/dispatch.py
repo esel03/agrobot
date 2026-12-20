@@ -64,6 +64,13 @@ def unregister_voice(db, event_id, pipeline):
             del _voices[key]
 
 
+def input_pending(db, event_id, due_at):
+    """Только живой владелец этой передачи может ещё сдавать принятый вход."""
+    with handoff:
+        voice = _voices.get((_database(db), event_id))
+        return bool(voice and voice[0].is_running() and voice[1].completion.input_pending(due_at))
+
+
 def retire_line(db, event_id):
     with handoff:
         _adapters.pop((_database(db), event_id), None)
@@ -83,11 +90,14 @@ def disconnect_voice(adapter):
 
 
 def _stop_voice(key):
-    voice = _voices.pop(key, None)
+    voice = _voices.get(key)
     if voice:
         loop, pipeline = voice
-        pipeline.revoked.set()
-        if not loop.is_closed():
+        if loop.is_closed():
+            pipeline.revoked.set()
+            del _voices[key]
+        elif not pipeline.revoked.is_set():
+            pipeline.revoked.set()
             loop.call_soon_threadsafe(pipeline.stop)
 
 

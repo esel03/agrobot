@@ -102,7 +102,13 @@ class OperationStore(LocalStore):
         states = {}
         for event in self.events(actor, scope):
             if datetime.fromisoformat(event['applied_at']) <= cutoff:
-                states[event['idempotency_key']] = event['receipt']
+                state = states.setdefault(event['idempotency_key'], dict(tool_refs=[]))
+                # The last receipt gives the outcome, not the proof of the original intent.
+                if event['kind'] == 'operation_prepared':
+                    state.update({k: event['payload'][k] for k in ('address', 'card_version', 'delta', 'consent')})
+                elif event['kind'] in ('operation_sent', 'tool_started'):
+                    state['tool_refs'].append(event['payload']['tool_call_id'])
+                state.update(event['receipt'])
         for state in states.values():
             if state['state'] == 'sent':
                 state.update(state='unknown', review=True)

@@ -336,14 +336,34 @@ class DialogueSession:
             self._record(work, effect.kind, question_id=effect.question_id, fact_ids=effect.fact_ids)
 
     def closed(self):
+        if self._closed:
+            return
         self._closed = True
         if self._active:
             self._release(self._active, 'closed')
         if self._sent and self._sent.selection:
             self._delivery(self._sent, 'delivery_unknown')
             self._sent = None
+        completion = self._pipe.completion
+        checked = None
         if self._checks is not None:
-            self._checks.close(publish_result=self._pipe.completion is None)
+            checked = self._checks.close(publish_result=completion is None)
+        if completion is not None:
+            # После отзыва звука _state() уже не разрешает речь. Для среза нужны
+            # исходные факты и последняя известная доставка, а не разрешение говорить.
+            view = self._current()
+            if view is None:
+                view = checked
+            if type(view) is not dict or any(view.get(k) != v for k, v in self._scope.items()):
+                return
+            if checked is not None and view is not checked:
+                # У проверяющего может быть полная карточка, у голоса — только её версия.
+                for k in ('owner_id', 'campaign_id', 'contact_id', 'run_id', 'call_id', 'plan_version',
+                          'snapshot_id', 'card_version', 'facts_state'):
+                    if k in view and k in checked and not _same(view[k], checked[k]):
+                        return
+                view = dict(checked | view, dialogue_checks=checked['dialogue_checks'])
+            completion.capture(view=view, questions=self._questions)
 
     def interrupted(self, trace, reason):
         work = next((w for w in (self._active, self._sent)

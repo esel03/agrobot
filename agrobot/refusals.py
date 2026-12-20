@@ -33,6 +33,17 @@ def _record(db, source, event, request, now, occurred):
     refusal_id = prior['refusal_id'] if prior else uuid4().hex
     audio = (event.get('audio_ref') or '').strip() or None
     text = (event.get('transcript_ref') or '').strip() or None
+    if not audio or not text:
+        # Отказ может прийти уже после применения итога. Повтор finalize не
+        # должен понадобиться для привязки материалов именно этой попытки.
+        saved = db.execute('''SELECT json_extract(e.request,'$.recording_ref'),
+                              json_extract(e.request,'$.transcript_ref')
+            FROM post_call_results p JOIN attempt_events e USING(run,attempt_id)
+            WHERE p.run=? AND p.contact_id=? AND p.attempt_id=? AND e.request_key=?
+              AND e.kind='attempt_finished' AND e.outcome='accepted' ''',
+                           (source['run'], source['contact_id'], aid, 'finish:' + aid)).fetchone()
+        if saved:
+            audio, text = audio or saved[0], text or saved[1]
     if prior:
         db.execute('''UPDATE refusals SET audio_ref=coalesce(audio_ref,?),
                       transcript_ref=coalesce(transcript_ref,?) WHERE attempt_id=?''', (audio, text, aid))

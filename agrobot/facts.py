@@ -6,7 +6,7 @@ import re
 
 from .clarification_count import ClarificationEvent, count_clarifications
 from .funnel import preview
-from .question_state import Event
+from .question_state import Attempt, Event, Question, State
 from .readback import correction_body
 from .schema import OFFER_FIELDS, SCALAR_TYPES, validate_card
 
@@ -35,6 +35,10 @@ def _speech(source):
 
 def _normalize(text):
     return ' '.join(text.casefold().replace('ё', 'е').split())
+
+
+def is_assent(quote):
+    return _text(quote) and _normalize(quote).rstrip('.!') in _ASSENT
 
 
 def _same_fragment(left, right):
@@ -136,13 +140,14 @@ def _measure(field, value, unit):
     return rf'(?P<number>[0-9]+(?: [0-9]{{3}})*(?:[.,][0-9]+)?) *{currency}{units[base]}'
 
 
-def _verify_readback(event, question, text, queue, state):
+def _verify_readback(event, question, index, queue, state):
+    text = queue.history[index].text
     statement = event['source']
     answer = event.get('answer')
     _speech(answer)
     if (statement['turn_id'] != question.turn_id or statement['turn_id'] == answer['turn_id']
             or statement['time_ms'] >= answer['time_ms']
-            or _normalize(answer['quote']).rstrip('.!') not in _ASSENT):
+            or not is_assent(answer['quote'])):
         raise ValueError('No distinct assent')
     if isinstance(question.source, dict):
         evidence = question.source['text'].strip()
@@ -165,7 +170,7 @@ def _verify_readback(event, question, text, queue, state):
     claim = rf'(?:{prefix})?(?:нет, )?{body}(?: по {address})?[.!]?'
     checks = ((readback, text), (claim, statement['quote']))
     if question.question_id in queue.correction_texts:
-        prior = next((a for a in reversed(queue.history) if not a.is_recap
+        prior = next((a for a in reversed(queue.history[:index]) if not a.is_recap
                       and a.status in ('aborted', 'delivery_unknown')
                       and queue.questions[a.question_id].address == question.address), None)
         if prior and prior.text:
@@ -369,7 +374,7 @@ def _record_question(state, queue, event, address, path):
     else:
         outcome = 'failed' if event['kind'] == 'unknown' else 'answered'
         if outcome == 'answered' and question.field in _KEY_FIELDS:
-            _verify_readback(event, question, attempt.text, queue, state)
+            _verify_readback(event, question, index, queue, state)
             answer = event['answer']
         else:
             answer = event['source']
@@ -410,6 +415,11 @@ def _same_value(left, right):
     return isinstance(a, bool) == isinstance(b, bool) and a == b
 
 
+def preserves_known(kind, reason):
+    """Неудача уточнения — не отзыв. Сам отзыв меняет поле и имеет порядок."""
+    return kind == 'unknown' and reason != 'withdrawn'
+
+
 def _check_revision(state, address, event):
     table, item, field = address
     source = event['source']
@@ -432,7 +442,7 @@ def _check_revision(state, address, event):
                     raise ValueError('Conflicting source revision')
         # A failed answer on another turn is not a correction. Its delivery
         # can be reported out of order and still counts towards review.
-        elif 'unknown' in (prior['kind'], event['kind']):
+        elif any(preserves_known(e['kind'], e.get('reason')) for e in (prior, event)):
             continue
         # Unassigned fragments can describe different lots in either order.
         if (table is None or item is not None) and old['time_ms'] > source['time_ms']:
@@ -562,6 +572,15 @@ def _confirm_address(state, event, delivery_index):
     question.update(status='resolved', resolved_item_id=event['item_id'], resolved_by=event['event_id'])
 
 
+def _observation(event):
+    source = event['source']
+    if event['kind'] == 'confirmed' and event['field'] in _KEY_FIELDS:
+        source = dict(statement=source, answer=event['answer'], attempt_id=event['attempt_id'],
+                      **{k: event[k] for k in _LINK})
+    return dict(event_id=event['event_id'], value=event['value'], unit=event['unit'],
+                confirmation=event['kind'], source=source, reason=event.get('reason'))
+
+
 def _observe(state, event, queue):
     kind, source = event['kind'], event['source']
     table, item, field = address = event.get('table_key'), event.get('item_id'), event['field']
@@ -592,7 +611,7 @@ def _observe(state, event, queue):
     if reason not in _BREAKS:
         _speech(source)
         _check_reservation(state, event)
-        if kind == 'unknown' and linked and _normalize(source['quote']).rstrip('.!') in _ASSENT:
+        if kind == 'unknown' and linked and is_assent(source['quote']):
             raise ValueError('Assent is not a failed clarification')
         _check_revision(state, address, event)
     if kind in ('candidate', 'confirmed'):
@@ -646,8 +665,6 @@ def _observe(state, event, queue):
                 revised = (source['turn_id'] == old['turn_id'] and source['revision'] > old['revision'])
                 if not revised and source['time_ms'] <= previous['source']['answer']['time_ms']:
                     raise ValueError('Obsolete correction')
-            source = dict(statement=source, answer=event['answer'], attempt_id=state['attempt_id'],
-                          **{k: event[k] for k in _LINK})
         else:
             _verify_scalar(value, source['quote'])
     count = _counts(state).get(path)
@@ -655,7 +672,7 @@ def _observe(state, event, queue):
     late = kind == 'unknown' and delivery_index is not None and any(
         q['attempt_id'] == state['attempt_id'] and q.get('delivery_index', -1) > delivery_index
         and (q['table_key'], q['item_id'], q['field']) == address for q in state['questions'])
-    if kind == 'unknown' and (row.get(field) is not None or late):
+    if late or row.get(field) is not None and preserves_known(kind, reason):
         # An unanswered correction is not a withdrawal of the original offer.
         if previous:
             previous['clarifications'] = failures
@@ -665,8 +682,7 @@ def _observe(state, event, queue):
         history = previous.pop('history', [])
         history.append(previous)
     row[field] = value
-    state['facts'][path] = dict(value=value, unit=unit, confirmation=kind, source=source,
-        reason=reason, clarifications=failures, history=history)
+    state['facts'][path] = dict(_observation(event), clarifications=failures, history=history)
 
 
 def _session_snapshot(state, questions):
@@ -718,16 +734,129 @@ def apply_fact(state, event, *, questions):
     return result
 
 
-def fact_result(state, *, schema, funnel, context):
+def _check_questions(state, queue):
+    """Сопоставить результаты с их выдачами, а не с последней репликой на адрес."""
+    if queue:
+        # Читаем журнал проигрывателя из capture в тех же типах, что и apply_fact.
+        queue = State(questions={k: Question(**v) for k, v in queue['questions'].items()},
+                      history=tuple(Attempt(**v) for v in queue['history']),
+                      attempt_history_start=queue['attempt_history_start'],
+                      correction_texts=queue['correction_texts'])
+    linked = set()
+    deliveries = set()
+    for q in state['questions']:
+        if q['attempt_id'] != state['attempt_id'] or not q.get('outcome'):
+            continue
+        index = q['delivery_index']
+        if (not queue or not _natural(index)
+                or not queue.attempt_history_start <= index < len(queue.history)):
+            raise ValueError('Missing question delivery')
+        delivery = queue.history[index]
+        question = queue.questions[q['question_id']]
+        event = state['events'][q['event_id']]
+        address = q['table_key'], q['item_id'], q['field']
+        status = _BREAKS.get(event.get('reason'), 'processed')
+        outcome = ('interrupted' if status != 'processed' else
+                   'failed' if event['kind'] == 'unknown' else 'answered')
+        answer = None if outcome == 'interrupted' else event['source']
+        if outcome == 'answered' and event['field'] in _KEY_FIELDS:
+            answer = event['answer']
+        if (delivery.is_recap or not _natural(q['generation']) or index in linked
+                or q['answer'] != answer or event['event_id'] != q['event_id']
+                or not all(q[k] == getattr(delivery, k) == event[k] for k in _LINK)
+                or q['text'] != delivery.text or delivery.status != status
+                or q['status'] != status or q['outcome'] != outcome or q['kind'] != question.kind
+                or address != question.address
+                or address != (event.get('table_key'), event.get('item_id'), event['field'])
+                or any(event[k] != state[k] for k in _SCOPE)):
+            raise ValueError('Inconsistent question evidence')
+        if outcome == 'answered':
+            if delivery.card_version is not None and delivery.card_version != event['base_version']:
+                raise ValueError('Card changed after commit')
+            if question.field in _KEY_FIELDS:
+                _verify_readback(event, question, index, queue, state)
+        linked.add(index)
+        deliveries.add(q['event_id'])
+    return deliveries
+
+
+def observed_changes(state, queue, schema, base_version):
+    """Только принятые apply_fact версии полей этой попытки, без значений черновика."""
+    deliveries = _check_questions(state, queue)
+    state = dict(state, schema=schema)
+    fields = {(None, f['key']): f for f in schema['fields'] if f['type'] != 'array<object>'}
+    fields.update({(t['key'], f['key']): f for t in schema['fields'] for f in t.get('fields', ())})
+    for path, current in state['facts'].items():
+        changes = []
+        version = base_version
+        for record in (*current.get('history', ()), current):
+            event = state.get('events', {}).get(record.get('event_id'))
+            if not event or event['attempt_id'] != state['attempt_id']:
+                continue  # Унаследованная история не является новой правкой.
+            table, item, field = event.get('table_key'), event.get('item_id'), event['field']
+            kind = event['kind']
+            _, address = _row(state, table, item, field, kind, None)
+            if (address != path or kind not in ('confirmed', 'unknown')
+                    or any(event[k] != state[k] for k in _SCOPE)
+                    or not _natural(event['base_version']) or not version <= event['base_version'] < state['version']
+                    or any(k in event for k in _LINK) and event['event_id'] not in deliveries):
+                raise ValueError('Invalid fact origin')
+            version = event['base_version'] + 1
+            if event.get('reason') not in _BREAKS:
+                _speech(event['source'])
+            if kind == 'confirmed':
+                spec = fields[table, field]
+                validate_card(dict(fields=[spec]), {field: event['value']})
+                if spec.get('unit') and spec['unit'] != event['unit']:
+                    raise ValueError('Unit does not match the published field')
+                if field in _KEY_FIELDS and event['event_id'] not in deliveries:
+                    raise ValueError('Missing readback')
+                if field not in _KEY_FIELDS:
+                    _verify_scalar(event['value'], event['source']['quote'])
+            elif event['value'] is not None or not _text(event.get('reason')):
+                raise ValueError('Expected null and reason')
+            fact = _observation(event)
+            if json.dumps(fact, sort_keys=True) != json.dumps({k: record[k] for k in fact}, sort_keys=True):
+                raise ValueError('Fact and observation disagree')
+            changes.append(dict(fact, clarifications=record['clarifications']))
+        if changes:
+            yield (table, item, field), path, changes
+
+
+def _interrupted(queue, attempt_id, questions):
+    # При закрытии голоса запись о прерывании может быть только у проигрывателя:
+    # нового хода для apply_fact уже не будет. Не дублируем обработанные выдачи.
+    seen = {q.get('delivery_index') for q in questions if q['attempt_id'] == attempt_id}
+    for index in range(queue['attempt_history_start'], len(queue['history'])):
+        delivery = queue['history'][index]
+        if index in seen or delivery['is_recap'] or delivery['status'] not in _BREAKS.values():
+            continue
+        q = queue['questions'][delivery['question_id']]
+        yield dict(delivery, table_key=q['table_id'], item_id=q['item_id'], field=q['field'],
+                   kind=q['kind'], attempt_id=attempt_id, outcome='interrupted', answer=None,
+                   delivery_index=index)
+
+
+def project_facts(state, schema, *, queue=None):
+    """Типы, полнота и вопросы без выбора этапа или следующего действия."""
     checked = validate_card(schema, state['card'])
     counts = _counts(state)
     facts = deepcopy(state['facts'])
     for path, fact in facts.items():
         fact['clarifications'] = counts[path].count if path in counts else 0
-    ctx = dict(context)
-    if any(c.threshold_reached for c in counts.values()):
-        ctx['mandatory_review'] = True
     questions = deepcopy(state['questions'])
+    if queue:
+        gaps = set(checked['missing'] + checked['ask'])
+        for q in _interrupted(queue, state['attempt_id'], questions):
+            questions.append(q)
+            table, item, field = q['table_key'], q['item_id'], q['field']
+            if table is not None and item is None:
+                continue
+            path = f'{table}/{item}/{field}' if table is not None else field
+            if path in gaps and path not in facts:
+                reason = 'playback_aborted' if q['status'] == 'aborted' else 'delivery_unknown'
+                facts[path] = dict(value=None, unit=None, confirmation='unknown', reason=reason,
+                                   source={k: q[k] for k in _LINK}, clarifications=0, history=[])
     # The contact still needs clarification, but the old playback cannot authorize it.
     for q in _pending_from_previous_attempt(state, questions):
         q['attempt_id'] = state['attempt_id']
@@ -743,9 +872,17 @@ def fact_result(state, *, schema, funnel, context):
         deliveries = sum(all(q.get(k) == v for k, v in address.items()) for q in questions)
         questions.append(dict(question_id=f"ask:{state['attempt_id']}:{path}:{deliveries}",
             **address, kind='clarification' if deliveries else 'base', status='planned'))
-    if (any(q['status'] == 'planned' and q['attempt_id'] == state['attempt_id'] for q in questions)
+    return dict(card=checked['card'], facts=facts, questions=questions,
+                complete=checked['complete'], missing=checked['missing']), counts
+
+
+def fact_result(state, *, schema, funnel, context):
+    result, counts = project_facts(state, schema)
+    ctx = dict(context)
+    if any(c.threshold_reached for c in counts.values()):
+        ctx['mandatory_review'] = True
+    if (any(q['status'] == 'planned' and q['attempt_id'] == state['attempt_id'] for q in result['questions'])
             or any(f['confirmation'] == 'unknown' for f in state['facts'].values())):
         ctx['open_question'] = True
-    decision = preview(schema, funnel, checked['card'], ctx)
-    return dict(decision, card=checked['card'], facts=facts, questions=questions,
-                complete=checked['complete'], missing=checked['missing'])
+    decision = preview(schema, funnel, result['card'], ctx)
+    return dict(decision, **result)

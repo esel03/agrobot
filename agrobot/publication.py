@@ -8,7 +8,7 @@ from .commands import MIGRATION_HOLDS
 from .delivery import validate_delivery
 from .drafts import _encode, _ids, _validate_blocks, _validate_profile
 from .schema import validate_schema
-from .storage import begin_write, connect
+from .storage import LocalStore, begin_write
 
 
 def _fields(schema, prefix=''):
@@ -172,13 +172,7 @@ def check_publication(db, owner, view, reserved, live, *, did_error=None):
     return None
 
 
-class PublicationStore:
-    def __init__(self, path):
-        self._db = connect(path)
-
-    def close(self):
-        self._db.close()
-
+class PublicationStore(LocalStore):
     def current(self, owner_id, campaign_id):
         return current_view(self._db, owner_id, campaign_id)
 

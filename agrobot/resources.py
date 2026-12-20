@@ -236,8 +236,9 @@ def reserve(db, run, job, reservation_id, now, updates=None):
     (delivery, settings, facts), timing = policy
     facts.update(resource_facts(facts, updates or {}))
     scope = {k: run[k] for k in ('owner_id', 'campaign_id', 'run_id')}
+    card = json.loads(job['card'])
     if (pauses(db, run) or utc(now) < max(params['starts_at'], job['due_at'])
-            or json.loads(job['card']).get('activity') != 'active'):
+            or card.get('activity') != 'active'):
         if 'manager_id' in params or (job['basis'] in _CALLBACKS and timing['reason']):
             tick(db, scope, jid, delivery, settings, facts, now)
         return 'blocked'
@@ -253,7 +254,14 @@ def reserve(db, run, job, reservation_id, now, updates=None):
     snapshot = dict(resources=rows, plan_version=job['plan_version'], settings_version=settings['version'],
                     manager_id=params.get('manager_id'), contact_id=job['contact_id'])
     if 'snapshot_id' in params:
-        snapshot['snapshot_id'] = snapshot_id
+        from .post_call import resume_card
+
+        # Обе ветви (оператор и диалог) могут получить одну и ту же следующую
+        # версию. Базу сравнения сохраняем до них, в транзакции захвата.
+        resume_card(db, job, card, snapshot_id, run['owner_id'])
+        snapshot.update(snapshot_id=snapshot_id, card=card,
+                        contact=dict(enterprise=contact['enterprise'], phone=contact['phone_e164'],
+                                     timezone=contact['timezone']))
     if 'queue' in result:
         snapshot['queue'] = result['queue']
         advance_queue(db, result['queue'])

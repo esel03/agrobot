@@ -422,6 +422,18 @@ _MIGRATIONS = (
         '''CREATE INDEX IF NOT EXISTS completion_queue ON reservation_progress(run,queued_at)
            WHERE background='queued' ''',
     ),
+    (
+        # Неизменные версии одной карточки контакта. Изменяемая проекция запуска
+        # и действующий план могут уйти вперёд независимо от квитанции.
+        '''CREATE TABLE IF NOT EXISTS post_call_results (
+            decision_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts,
+            event_id TEXT NOT NULL UNIQUE REFERENCES attempt_events,
+            json_ref TEXT NOT NULL UNIQUE, projection TEXT NOT NULL,
+            run INTEGER NOT NULL, contact_id INTEGER NOT NULL, card_version INTEGER NOT NULL,
+            next_job_id TEXT, UNIQUE(contact_id,card_version), UNIQUE(run,next_job_id),
+            FOREIGN KEY(run,contact_id) REFERENCES attempt_cards,
+            FOREIGN KEY(run,next_job_id) REFERENCES attempt_jobs)''',
+    ),
 )
 
 
