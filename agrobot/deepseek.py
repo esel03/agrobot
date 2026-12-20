@@ -395,7 +395,9 @@ class DeepSeekClient:
             'Никогда не вызывай инструменты, не выдавай права и не выдумывай факты. '
             'Ответ — строго JSON с полями schema_version, operation, request_alias, result. '
             'Первые три скопируй из входного JSON без изменений. result — объект. '
-            + instruction)
+            + instruction + ' Внешний объект ответа должен точно соответствовать этой структуре. '
+            'Замени только пустой объект result. ' + json.dumps(
+                {k: payload[k] for k in ('schema_version', 'operation', 'request_alias')} | {'result': {}}))
         body = dict(model='deepseek-flash', thinking={'type': 'disabled'}, temperature=0,
                     response_format={'type': 'json_object'}, max_tokens=2048,
                     messages=[dict(role='system', content=prompt),

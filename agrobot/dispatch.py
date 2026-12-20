@@ -273,10 +273,11 @@ def _compatible_delivery(published, delivery, params):
 
 
 class DispatchStore(AttemptStore):
-    def __init__(self, path, clock, adapter, live):
+    def __init__(self, path, clock, adapter, live, *, dual=None):
         super().__init__(path, clock)
         self._adapter = adapter
         self._live = live
+        self._dual = dual
         self._path = path
         # После рестарта не ждать повтора команды или запрета.
         with handoff:
@@ -428,6 +429,13 @@ class DispatchStore(AttemptStore):
         body, = db.execute('SELECT card FROM attempt_cards WHERE run=? AND contact_id=?',
                            (run['id'], job['contact_id'])).fetchone()
         card = json.loads(body)
+        if not denial and plan['purpose'] == 'call_plan':
+            from . import dual_plan
+            mapping = dual_plan.session_map(json.loads(plan['plan']))
+            if not mapping or mapping.get('revision') != plan['revision'] or mapping.get('source') != plan['source']:
+                denial = 'dialog_plan'
+            else:
+                denial = dual_plan.current(db, job, scope, snapshot, now, mapping=mapping, dual=self._dual)
         expected_action = None if job['basis'] == 'initial' else job['basis']
         if (job['contact_id'] not in params['selection'] or run['state'] != 'running'
                 or card.get('action') != expected_action

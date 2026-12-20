@@ -214,7 +214,7 @@ class AutonomousQueue:
     """
 
     def __init__(self, db_path, owner_id='local', *, enabled=False, adapters=(), limits=None,
-                 live=None, status_session=None):
+                 live=None, status_session=None, dual=None):
         self.path = _path(db_path)
         if not commands._id(owner_id) or type(enabled) is not bool:
             raise ValueError('owner_id/enabled')
@@ -236,6 +236,7 @@ class AutonomousQueue:
             self._adapters[adapter.profile_id] = adapter
         self._process_results = enabled
         self._enabled = bool(enabled and self._adapters and self._limits and live is not None)
+        self._dual = dual
         self._status_session = status_session
         self._recovered = {}
         self._restart_pending = {}

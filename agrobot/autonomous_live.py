@@ -27,7 +27,7 @@ class _Gateway(dispatch.DispatchStore):
     def __init__(self, pump, adapter):
         self._stop = pump._stop
         self._control = adapter._control
-        super().__init__(pump.path, now, adapter, pump._live)
+        super().__init__(pump.path, now, adapter, pump._live, dual=pump._dual)
 
     def _prepare(self, cmd, request, received, transfer):
         # Called inside the real handoff and intent transaction, before _admit.
@@ -262,7 +262,7 @@ def _transfer(db, pump, choice):
         if pump._stop.is_set():
             return dict(outcome='stopped')
         plan = dialog_plan.prepare_dialog_plan(db, scope, data['job_id'], **generation,
-                snapshot=snapshot, revision=data['revision'], policy=_policy(scope, snapshot), client=None, now=now)
+                snapshot=snapshot, revision=data['revision'], policy=_policy(scope, snapshot), client=None, now=now, dual=pump._dual)
         if plan['status'] != 'ready':
             return dict(outcome=plan['status'], reason=plan['reason'])
         with closing(_Gateway(pump, adapter)) as gateway:

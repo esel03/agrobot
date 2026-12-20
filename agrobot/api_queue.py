@@ -46,6 +46,15 @@ def _monitor(db, run, result):
                  WHERE run=? ORDER BY rowid""", (run,)):
         if entry['job_id'] in jobs:
             jobs[entry['job_id']]['admissions'].append(dict(entry))
+    # Отображаем только причину и источник, не содержимое карточки или запроса.
+    for plan in db.execute("""SELECT job_id,status,reason,source,revision FROM dialog_plan_checked p
+            WHERE run=? AND purpose='call_plan' AND rowid=(SELECT max(rowid) FROM dialog_plan_checked x
+                WHERE x.run=p.run AND x.job_id=p.job_id)""", (run,)):
+        if plan['job_id'] in jobs:
+            job = jobs[plan['job_id']]
+            job['dialog_plan'] = dict(plan)
+            if plan['status'] == 'held' and job['state'] in ('held', 'cancelled'):
+                job['reason'] = plan['reason']
     for resource in result['resources']:
         resource['protected'] = 0
     promised = {jid: job for jid, job in jobs.items() if job['basis'] in attempts._CALLBACKS

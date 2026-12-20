@@ -190,13 +190,18 @@ def _current(db, scope, job_id, reservation_id, claim_version, admission_version
 
 
 def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, admission_version,
-                        snapshot, revision, policy, client, now):
+                        snapshot, revision, policy, client, now, dual=None):
     stale = dict(status='stale', reason='not_current', source='none', plan=None)
     if (not _matches(scope, snapshot) or not _id(job_id) or not _id(reservation_id)
             or not all(map(_version, (claim_version, admission_version, revision)))):
         return stale
     scope, snapshot = scope.copy(), deepcopy(snapshot)
     binding = scope, job_id, reservation_id, claim_version, admission_version, snapshot
+    options = None
+    if dual is not None:
+        from . import dual_plan
+        options = dual_plan.settings(dual, scope['owner_id'], scope['campaign_id'])
+    active = options and options['active']
     with db:
         begin_write(db)
         job = _current(db, *binding)
@@ -209,21 +214,42 @@ def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, adm
             if (previous['revision'] == revision and previous['status'] == 'ready'
                     and previous['snapshot_id'] == snapshot['snapshot_id'] and previous['plan_version'] == job['plan_version']
                     and previous['reservation_id'] == reservation_id and previous['claim_version'] == claim_version):
-                return dict(status='ready', reason=previous['reason'], source=previous['source'], plan=json.loads(previous['plan']))
+                cached = json.loads(previous['plan'])
+                if previous['purpose'] == 'call_plan':
+                    if not active or dual_plan.current(db, job, scope, snapshot, now(), mapping=dual_plan.session_map(cached), dual=dual):
+                        return stale
+                elif active:
+                    return stale
+                return dict(status='ready', reason=previous['reason'], source=previous['source'], plan=cached)
             return stale
         started = utc(now())
         mode = policy.get('mode', 'LOCAL_ONLY')
         if mode not in ('LOCAL_ONLY', 'CLOUD_SYNTHETIC', 'CLOUD_FILTERED'):
             mode = 'unknown'
         gate = _gate(mode, policy, snapshot)
+        denial = None
+        if options:
+            denial = dual_plan.current(db, job, scope, snapshot, started)
+        if active:
+            mode = options['mode']
+            gate = dict(allowed=bool(options['enabled'] and not denial), filter_version='call_plan.v1',
+                        reason=denial or 'preparing')
         db.execute('''INSERT INTO dialog_plan_checked
             (run,job_id,admission_version,revision,reservation_id,claim_version,plan_version,snapshot_id,
              mode,filter_version,purpose,allowed,status,reason,source,checked_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,'dialog_plan',?,'preparing',?,'none',?)''',
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'preparing',?,'none',?)''',
             (*key, revision, reservation_id, claim_version, job['plan_version'], snapshot['snapshot_id'],
-             mode, gate['filter_version'], gate['allowed'], gate['reason'], started))
+             mode, gate['filter_version'], 'call_plan' if active else 'dialog_plan', gate['allowed'], gate['reason'], started))
 
-    result = _prepare(gate, policy, client, scope, snapshot, revision)
+    if active and denial:
+        result = dict(status='held', reason=denial, source='none', plan=None)
+    elif active:
+        result = dual_plan.prepare(job, snapshot, revision, dual, options, started)
+    else:
+        if options and options['enabled'] and not denial:
+            # Теневой режим не меняет ни публикацию, ни допуск исходной кампании.
+            dual_plan.prepare(job, snapshot, revision, dual, options, started)
+        result = _prepare(gate, policy, client, scope, snapshot, revision)
     with db:
         begin_write(db)
         stamp = now()
@@ -232,11 +258,21 @@ def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, adm
                                WHERE run=? AND job_id=? AND admission_version=?''', key).fetchone()[0]
         if not current or current['run'] != job['run'] or current['snapshot'] != job['snapshot'] or latest != revision:
             result = stale
-        elif result['status'] == 'held':
+        elif active:
+            denial = dual_plan.current(db, current, scope, snapshot, stamp, dual=dual,
+                                       mapping=dual_plan.session_map(result['plan']))
+            if denial:
+                result = dict(status='held', reason=denial, source='none', plan=None)
+        if result['status'] == 'held':
             scheduler.release_reservation(db, job, utc(stamp))
-            db.execute("UPDATE attempt_jobs SET state='held' WHERE run=? AND job_id=?", key[:2])
             db.execute('UPDATE attempt_runs SET version=version+1 WHERE id=?', (job['run'],))
-            scheduler.recheck_promise(db, scope, job, json.loads(job['settings']), stamp)
+            if result['reason'] in ('review_no_questions', 'plan_expired'):
+                from .attempts import _CALLBACKS
+                scheduler._review(db, job, job['basis'] in _CALLBACKS)
+                db.execute('DELETE FROM scheduler_state WHERE run=? AND job_id=?', key[:2])
+            else:
+                db.execute("UPDATE attempt_jobs SET state='held' WHERE run=? AND job_id=?", key[:2])
+                scheduler.recheck_promise(db, scope, job, json.loads(job['settings']), stamp)
         db.execute('''UPDATE dialog_plan_checked SET status=?,reason=?,source=?,plan=?,checked_at=?
                       WHERE run=? AND job_id=? AND admission_version=? AND revision=?''',
                    (result['status'], result['reason'], result['source'],
