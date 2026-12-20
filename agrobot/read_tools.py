@@ -103,7 +103,11 @@ class ReadSession:
         event.update(kind=kind, at_ms=self._clock(), topic_id=op.topic, address=op.address,
                      tool_call_id=op.call_id, card_version=op.card_version, **fields)
         try:
-            return not self._unsafe(event) and self._journal(deepcopy(event)) is True
+            accepted = not self._unsafe(event) and self._journal(deepcopy(event)) is True
+            recording = getattr(getattr(self._speech, '_pipe', None), 'recording', None)
+            if accepted and recording is not None:
+                recording.read_event(event)
+            return accepted
         except Exception:
             return False
 

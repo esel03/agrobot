@@ -608,4 +608,8 @@ def finalize(db, actor, packet):
                     json.dumps(projection, allow_nan=False), row['run'], row['contact_id'], version,
                     plan and plan['job_id']))
         completion._advance(db, row, completion._settings(db, run), now)
+        # Keep the evidence and the card in the same transaction.
+        from . import evidence, post_call_materials
+        evidence.install(db)
+        post_call_materials.bind_post_call(db, actor, packet, projection, dict(event, **receipt))
     return dict(event, **receipt)

@@ -18,6 +18,7 @@ class VoiceCompletion:
         loop = asyncio.get_running_loop()
         self.db, self.actor = db, actor.copy()
         self.speech, self.reads = speech, reads
+        self.capture_receipt = None
         self.input_sent = False
         self._draining = False
         self.finished = None
@@ -75,7 +76,9 @@ class VoiceCompletion:
                 and speech.intact(next(reversed(speech._started.copy()), None)))
 
     def capture(self, *, view, questions):
-        return completion.capture(self.db, self.actor, self.address, view=view, questions=questions)
+        receipt = completion.capture(self.db, self.actor, self.address, view=view, questions=questions)
+        self.capture_receipt = receipt.copy()
+        return receipt
 
     def close_input(self):
         """Весь принятый хвост прошёл VAD. Не ждать зависшего STT для фиксации адреса."""

@@ -1,6 +1,7 @@
 """One event-loop owner per attempt, with a shared pool for blocking inference."""
 
 import asyncio
+import sqlite3
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -127,6 +128,8 @@ class AudioPipeline:
         self.workers = set()
         self.revoked = Event()
         self.completion = None
+        self.recording = None
+        self._recording_task = None
         self._clock = clock_ms
         self._sleep = sleep_ms
         self._max_messages = max_messages
@@ -231,6 +234,46 @@ class AudioPipeline:
         await self.close()
         while self.workers:
             await asyncio.wait(tuple(self.workers))
+        if self.recording is not None and self.completion is not None:
+            if self._recording_task is None:
+                self._recording_task = asyncio.create_task(self._save_recording())
+            await asyncio.shield(self._recording_task)
+
+    def record_call(self, completion):
+        """Only the live recognizer's checked VoiceCompletion may attach a recorder."""
+        from .call_recording import CallRecording
+        if (self.completion is not completion or self.recording is not None
+                or completion.address['session_id'] != self.session_id):
+            raise ValueError('Invalid recording attachment')
+        try:
+            self.recording = CallRecording.from_call(completion.db, completion.actor,
+                                                     completion.address, self._clock())
+        except (ValueError, KeyError, TypeError, PermissionError, sqlite3.Error) as exc:
+            self._errors.append('recording attachment: ' + type(exc).__name__)
+            self._review = True
+
+    async def _save_recording(self):
+        db, actor = self.completion.db, self.completion.actor
+        try:
+            for entry in self._dialogue.trace if self._dialogue is not None else ():
+                self.recording.delivery(entry)
+            path = db.execute('PRAGMA database_list').fetchone()[2]
+            if path and not db.in_transaction:
+                await asyncio.to_thread(self.recording.save_file, path, actor.copy())
+            else:
+                self.recording.save(db, actor)
+            self.recording.saved = True
+        except (ValueError, PermissionError, OSError, sqlite3.Error, TypeError, KeyError) as exc:
+            # Missing material must not keep the transport, voice claim or heartbeat alive.
+            self._errors.append('recording unavailable: ' + type(exc).__name__)
+            self._review = True
+            from .evidence import install, store_evidence
+            try:
+                install(db)
+                store_evidence(db, actor, self.completion.address['attempt_id'],
+                               events=[dict(event_id='media:unavailable', kind='recording_unavailable', at_ms=0)])
+            except (ValueError, PermissionError, sqlite3.Error, OSError):
+                self._errors.append('recording failure could not be persisted')
 
     async def _read(self):
         sequence = 0
@@ -256,6 +299,8 @@ class AudioPipeline:
                 frame = Frame(sequence, encode_frame(pcm, SLIN16), SLIN16.frame_ms, received,
                               targets, self.minimum_epoch)
                 accepted = self._buffers.push('rx', frame, now)
+                if self.recording is not None:
+                    self.recording.incoming(frame.sequence, frame.pcm, frame.received_ms, now, accepted)
                 if not accepted:
                     self._review = True
                 output = self._synthesis if self._active else None
@@ -384,6 +429,9 @@ class AudioPipeline:
         self._sent = 0
         now = self._clock()
         self._synthesis = Synthesis(self._media.session_id, turn_id, response_id, epoch, mode, now)
+        if self.recording is not None:
+            work = self._dialogue._active if self._dialogue is not None else None
+            self.recording.begin_output(turn_id, response_id, epoch, work.permit if work else None, now)
         self._active = True
         self._next = 0
         self._mark('commit', now)
@@ -444,6 +492,9 @@ class AudioPipeline:
         return True
 
     def _released(self, reason):
+        if self.recording is not None and self._synthesis is not None:
+            s = self._synthesis
+            self.recording.release(s.response_id, s.epoch, reason, self._clock())
         self._space.set()
         callback, self._release = self._release, None
         self._allowed = None
@@ -485,6 +536,8 @@ class AudioPipeline:
                         self._errors.append('tx send stalled')
                         self._review = True
                     self._sending_since = None
+                if sent and self.recording is not None:
+                    self.recording.sent(response_id, epoch, frame.sequence, frame.pcm, now)
                 if not self._matches(response_id, epoch):
                     return
                 if not sent:

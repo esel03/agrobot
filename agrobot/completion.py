@@ -351,6 +351,17 @@ def _packet(db, row):
         if saved:
             event = json.loads(saved['request'])
             packet.update(event['evidence'], capture_id=saved['event_id'], session_id=event['session_id'])
+    if row['call_id']:
+        # A recording may finish later. Capture only existing addresses here.
+        # The immutable packet and its list of tool operations survive a late append.
+        from .evidence import material_refs
+        refs = material_refs(db, scope, row['attempt_id'])
+        for key in _MATERIALS:
+            if refs[key] is not None and packet[key] is None:
+                packet[key] = refs[key]
+        for ref in refs['tool_refs']:
+            if ref not in packet['tool_refs']:
+                packet['tool_refs'].append(ref)
     missing = 'unavailable' if row['call_id'] else 'not_connected'
     packet['missing'] = {k: missing for k in ('call_id', *_MATERIALS) if packet[k] is None}
     if packet['end_reason'] is None:
@@ -491,7 +502,8 @@ def _stage_ban(db, row):
         return
     refusal = dict(scope=_scope(row), attempt_id=row['attempt_id'], contact_id=row['contact_id'],
                    event_id='asr:' + uuid4().hex, occurred_at=final['occurred_at'],
-                   quote=final['text'], reason='do_not_call')
+                   quote=final['text'], reason='do_not_call', source_turn_id=final['turn_id'],
+                   source_revision=final['revision'])
     # Не оставлять окно допуска между сохранением финала и применением отказа.
     db.execute('INSERT INTO refusal_holds VALUES (?,NULL,?,?,?)',
                (row['recipient_id'], row['run'], refusal['event_id'], json.dumps(refusal, sort_keys=True)))

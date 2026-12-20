@@ -148,10 +148,14 @@ class SpeechSession:
     def bind_completion(self, db, actor, scope, *, reads=None):
         """Attach this live recognizer to its answered call in the owning loop."""
         from .voice_completion import VoiceCompletion
-        return VoiceCompletion(db, actor, scope, self, reads)
+        completion = VoiceCompletion(db, actor, scope, self, reads)
+        self._pipe.record_call(completion)
+        return completion
 
     def _emit(self, out, kind, now, **fields):
         event = dict(self._address, kind=kind, at_ms=now, **fields)
+        if getattr(self._pipe, 'recording', None) is not None:
+            self._pipe.recording.speech_event(event)
         self.trace.append(event.copy())
         out.append(event)
 
