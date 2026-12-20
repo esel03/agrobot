@@ -21,21 +21,24 @@ def gpu_free():
 
 
 @contextmanager
-def resource_guard(layers):
+def resource_guard(layers, *, single_line=False):
     if layers==0:
         yield
         return
     from agrobot.qwen_schedule import SLOTS,CONTEXT,BATCH
-    if not 0<layers<=30 or (SLOTS,CONTEXT,BATCH)!=(1,2048,128):
+    compact = single_line and layers==32 and (SLOTS,CONTEXT,BATCH)==(1,1536,64)
+    if not compact and (not 0<layers<=23 or (SLOTS,CONTEXT,BATCH)!=(1,2048,128)):
         raise ValueError('Ожидается изолированный однопоточный профиль контекста')
     free,load=gpu_free()
-    if free<5500 or load>5:
+    if free<(5680 if compact else 5500) or load>5:
         raise RuntimeError('GPU занят')
     stop=Event()
+    minimum=[free]
     def monitor():
         try:
             while not stop.wait(.15):
-                if gpu_free()[0]<1090:
+                minimum[0]=min(minimum[0],gpu_free()[0])
+                if minimum[0]<1090:
                     os._exit(79)
         except Exception:
             os._exit(80)
@@ -46,6 +49,7 @@ def resource_guard(layers):
     finally:
         stop.set()
         worker.join(5)
+        print(json.dumps(dict(gpu_min_free_mib=minimum[0])), flush=True)
 
 
 class Models:
@@ -54,9 +58,16 @@ class Models:
         self.options = options
         started = monotonic_ns()
         use_cuda = bool(options.gpu_layers)
+        # Один исполнитель только для отдельной, обеспеченной запасом, линии.
+        compact = options.gpu_layers==32
+        if compact and (options.channel!='engine' or options.load!=1):
+            raise ValueError('Компактный профиль разрешён только на одной линии движка')
+        workers = 1 if compact else 2
         self.whisper = WhisperModel(os.environ['DUAL_ASR'],device='cuda' if use_cuda else 'cpu',
-                                    compute_type='int8_float16' if use_cuda else 'int8',cpu_threads=2,num_workers=2,
+                                    compute_type='int8_float16' if use_cuda else 'int8',cpu_threads=2,num_workers=workers,
                                     local_files_only=True)
+        if compact and gpu_free()[0] < 3965:
+            raise RuntimeError('После загрузки Whisper недостаточный запас для 32 слоёв')
         self.llm = LocalLLM(load_qwen(os.environ['DUAL_QWEN'],gpu_layers=options.gpu_layers))
         if not use_cuda:
             self.llm.backend._llama._ctx.set_n_threads(3,3)
@@ -65,7 +76,7 @@ class Models:
         self.policy = LinePolicy('Дмитрий','faster-whisper-prefix',llm['model'],llm['version'],
                                  tts['model'],tts['version'],8000)
         self.environment = dict(policy=asdict(self.policy),gpu_layers=options.gpu_layers,
-                                asr=Path(os.environ['DUAL_ASR']).name,asr_workers=2,
+                                asr=Path(os.environ['DUAL_ASR']).name,asr_workers=workers,
                                 compute_type=self.whisper.model.compute_type,
                                 rate=16000,receiver_rate=8000,model='WhisperPrefixes')
         print(json.dumps(dict(load_ms=round((monotonic_ns()-started)/1e6),environment=self.environment),

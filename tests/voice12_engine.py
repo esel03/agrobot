@@ -10,6 +10,7 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import re
 from threading import Event, Thread
 from time import monotonic_ns
 from uuid import uuid4
@@ -200,6 +201,17 @@ class Payload:
 class Input(SpeechSession):
     def _emit(self, out, kind, now, **fields):
         super()._emit(out,kind,now,**fields)
+        if kind in ('partial','final'):
+            text = out[-1].get('text','')
+            norm = ' '.join(re.findall(r'\w+',text.casefold()))
+            # Регистрируем только отношение двух гипотез, не их тексты.
+            prev = getattr(self,'previous',None)
+            self.revisions.append(dict(kind=kind,rev=out[-1]['revision'],
+                  length=len(text),comparison='first' if prev is None else 'same' if text==prev[0]
+                  else 'format' if norm==prev[1] else 'words'))
+            self.previous=(text,norm)
+            if kind=='final':
+                self.previous=None
         if kind in ('partial','final') and (not self.speed or not self.speed.speed.enabled):
             self.probe.mark(kind,turn=out[-1]['turn_id'],revision=out[-1].get('revision'))
         if kind=='review':
@@ -358,6 +370,7 @@ async def one(case,runner,sink,pool):
                    hangup=access.hangup,clock_ms=ms,threshold_ms=runner.policy.threshold_ms,
                    pause_ms=runner.policy.pause_ms,**addr)
     speech.probe = probe
+    speech.revisions = []
 
     def current():
         if not pipe.revoked.is_set():
@@ -417,7 +430,7 @@ async def one(case,runner,sink,pool):
         approvals = [dict(response=pair[0],generation=pair[1],answer=text)
                      for pair,text in wire.held.items()]
         print(json.dumps(dict(id=case.row['id'],attempt=who.attempt_id,
-                              final=[item[3] for item in received],approvals=approvals,
+                              final=[item[3] for item in received],approvals=approvals,revisions=speech.revisions,
                               played=wire.done.is_set(),lost_frames=stats.rx.dropped_frames,
                               reasons=[v['reason'] for v in probe.events if v['event']=='miss' and 'reason' in v],
                               answers=[e['kind'] for _,e in wire.sink.receipts() if e['id'] in
@@ -443,7 +456,7 @@ class Engine(Models):
 @contextmanager
 def engine(options):
     with ExitStack() as stack:
-        stack.enter_context(resource_guard(options.gpu_layers))
+        stack.enter_context(resource_guard(options.gpu_layers,single_line=options.load==1))
         sinks=[stack.enter_context(_receiver()) for _ in range(options.load)]
         runner=Engine(options,sinks)
         try:
