@@ -271,6 +271,8 @@ class PhoneDialogue:
             grant = studio.prices.confirm(service, cid, preview['token'], True, self.session)
             self._approval = grant['price_approval']
 
+        from agrobot.speed_endpoint import Endpoint
+        self.endpoint=Endpoint()
         self._spare=None
         self.prime()
 
@@ -307,6 +309,12 @@ class PhoneDialogue:
             if result is None or self._stream_turn != turn or self._closed.is_set():
                 return
             text,confidence = result
+            if self.speed.flags.get('adaptive'):
+                with self.speed.lock:
+                    if self._stream_turn!=turn or self.speed._turn!=turn or self.speed._final:
+                        return
+                    # 8 kHz 16-bit mono plus a 44-byte PCM WAV header.
+                    self.endpoint.update(text,confidence,(len(wav)-44)//16)
             from agrobot.speed_draft import builder
             d=self.individual
             build=None

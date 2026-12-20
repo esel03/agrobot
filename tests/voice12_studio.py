@@ -152,7 +152,8 @@ class Monitor:
         if self.case.row['response'] and (not self.done or not actual):
             self.case.trace.mark('unserved',reason='no_receipt' if not self.done else 'inaudible')
             self.case.quality = False
-        if self.phone.last_kind=='goodbye' and self.case.row['mode']=='free' and not self.phone.individual.stopped:
+        if (self.phone.last_kind=='goodbye' and self.case.row['mode']=='free'
+                and self.phone.individual is not None and not self.phone.individual.stopped):
             self.case.trace.mark('miss',reason='no_free_response')
             self.case.quality = False
 
@@ -293,18 +294,24 @@ class Rig:
         self.active.case = case
         case.control_started = not prior_required(case.row)
         phone = PhoneDialogue(self.target,case.service,case.cid,case.version,
-                              manager_version=case.plan['manager_version'],dual_example=study(case.row),
+                              manager_version=case.view['manager_version'],
+                              dual_example=None if case.variant=='А' else study(case.row),
                               channel=self.options.channel)
         try:
+            if case.variant=='А' and (phone.individual is not None or phone.speed.enabled):
+                raise ValueError('В контрольной группе включена новая функция')
             if phone.speed.flags['revision']!=case.speed_revision:
                 raise ValueError('Изменились параметры замера')
             run_case(case,phone,sink,self.options,start)
         except Exception as error:
-            case.trace.mark('miss',reason=type(error).__name__)
+            reason = type(error).__name__
+            if str(error)=='request_id: генерация отменена или истекло время ожидания':
+                reason = 'generation_interrupted_or_timed_out'
+            case.trace.mark('miss',reason=reason)
             case.quality = False
-            if case.row['response']:
+            if case.row['response'] and not any(e['event']=='unserved' for e in case.trace.events):
                 case.trace.mark('unserved')
-            print(json.dumps(dict(id=case.row['id'],error=type(error).__name__)),flush=True)
+            print(json.dumps(dict(id=case.row['id'],error=reason),ensure_ascii=False),flush=True)
         finally:
             phone.close()
             end = monotonic_ns()+10_000_000_000
@@ -315,6 +322,16 @@ class Rig:
             del self.active.case
 
     def __call__(self, cases):
+        # А использует прежний локальный путь. Не выдаём учебную карту за
+        # состоявшуюся сверку. Сохраняем состав группы и все строки в отчёте.
+        if any(c.variant=='А' and prior_required(c.row) for c in cases):
+            for case in cases:
+                why = ('legacy_no_prior_map' if prior_required(case.row)
+                       else 'incomplete_legacy_group')
+                case.trace.mark('miss',reason=why)
+                if case.row['response']:
+                    case.trace.mark('unserved',reason=why)
+            return
         start = Barrier(len(cases))
         with ThreadPoolExecutor(max_workers=len(cases)) as pool:
             jobs = [pool.submit(self.one,case,sink,start) for case,sink in zip(cases,self.sinks,strict=True)]

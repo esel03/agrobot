@@ -48,6 +48,7 @@ class Listening:
         self.c = np.zeros_like(self.h)
         self.context = np.zeros((1,576),np.float32)
         self.last = 0.
+        self.gate = None
         self.pending = bytearray()
         self.before = deque(maxlen=12)
         self.voiced = bytearray()
@@ -108,7 +109,8 @@ class Listening:
             else:
                 self.voiced.extend(block)
                 self.quiet = 0 if score>.30 else self.quiet+1
-                if self.quiet>=23 or len(self.voiced)>=15*16000:
+                early = self.gate(block) if self.quiet and self.gate else False
+                if early or self.quiet>=23 or len(self.voiced)>=15*16000:
                     yield self.finish()
 
     def finish(self):
@@ -141,7 +143,33 @@ class Duplex:
         self._block = self._last_prefix = 0
         self._batch = self._input = None
         self._prefix_done = False
+        self._queued_input = False
+        self.ear.gate=self._boundary
         self._started = False
+
+    def _boundary(self,block):
+        if not self.speed or not self.speed.enabled:
+            return False
+        active=self.speed.mode=='active'
+        if active:
+            from agrobot.voice_tail import weak_voice
+            if weak_voice(block,8000):
+                self.ear.quiet=0
+                return False
+        if not self.speed.flags.get('adaptive') or self._prefix_done:
+            return False
+        ear=self.ear
+        quiet=ear.quiet*32
+        if quiet<256:
+            return False
+        # The input may contain a partial next 32 ms window. Only exact
+        # digital silence is safe to disregard before classifying it.
+        pending=bool(self.pending or self._queued_input or any(ear.pending) or self.waiting)
+        if not self.session.endpoint.ready(len(ear.voiced)//16-quiet,quiet,pending):
+            return False
+        self._prefix_done=True
+        self.speed.note('endpoint',quiet_ms=quiet,applied=active)
+        return active
 
     def _background(self,turn,number,wav):
         try:
@@ -155,7 +183,8 @@ class Duplex:
                 or not self.ear.voiced or self.ear.quiet>12):
             return
         length = len(self.ear.voiced)
-        if length<12800 or length-self._last_prefix<3840:
+        minimum,interval=(7680,2560) if self.speed.flags.get('adaptive') else (12800,3840)
+        if length<minimum or length-self._last_prefix<interval:
             return
         if not _PREFIX_SLOT.acquire(blocking=False):
             return
@@ -197,6 +226,8 @@ class Duplex:
                 if self.speed.enabled:
                     self.guard = None
                     self._last_prefix=self._block=0
+                    self._prefix_done=False
+                    self.session.endpoint.reset()
                     self.session._stream_turn = uuid4().hex
                     self.speed.begin(self.session._stream_turn)
                 else:
@@ -257,7 +288,9 @@ class Duplex:
             if kind==3 and raw==b'#' and self.ear.voiced:
                 self.queue_speech(self.ear.finish())
             elif kind==0x10 and not n%2:
+                self._queued_input=bool(select.select([sock],[],[],0)[0])
                 self.speech(raw)
+                self._queued_input=False
         return True
 
     def exchange(self,sock,greeting):
