@@ -206,7 +206,8 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
             if name not in FONTS:
                 raise PermissionError
             return Response(FONTS[name], media_type='font/woff2')
-        if name not in ('app.js', 'style.css', 'dual_profile.js', 'dual_profile.css'):
+        if name not in ('app.js', 'style.css', 'dual_profile.js', 'dual_profile.css',
+                        'dual_settings.js', 'dual_settings.css'):
             raise PermissionError
         return FileResponse(_STATIC / name)
 
@@ -430,4 +431,6 @@ def create_app(db_path, *, owner_id='local', dids=None, lines=None, skills=None,
     from .dual_profile import install_profile
     app.state.dual = dual
     install_profile(app, service, studio, dual)
+    from .dual_web import install_dual
+    install_dual(app, service, dual)
     return app

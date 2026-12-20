@@ -831,6 +831,7 @@ function attachBrowserPhone(){
     ringing:'Идёт вызов',connected:'Разговор',completed:'Завершён',rejected:'Отклонён',
     timeout:'Нет ответа',failed:'Ошибка',cancelled:'Отменён',disconnected:'Связь прервана'};
   const active=data=>list(data?.calls).filter(v=>v.active);
+  const waiting=data=>list(data?.calls).some(v=>v.active||(v.dual_pending&&!v.dual_report));
   function selection(){
     if(!mounted())return;
     const count=qSelected().length;
@@ -849,9 +850,11 @@ function attachBrowserPhone(){
     const rows=[...active(data),...data.calls.filter(v=>!v.active).slice(0,3)].map(v=>
       `<div class="row bp-call"><span class="time">${esc(v.phone)}</span>
         <span class="sm ${v.active?'bp-live':'muted'}">${esc(labels[v.status]||'Нет данных')}${v.turns>0?' · Реплик — '+esc(v.turns):''}</span>
+        ${v.dual_report?button('browser-report','Учебный отчёт','',v.call_id,'small'):
+          v.dual_pending?'<span class="sm muted">Проверяем карточку…</span>':''}
         ${v.active?button('browser-stop','Завершить','',v.call_id,'danger small',`aria-label="Завершить звонок ${esc(v.phone)}"`):''}</div>`).join('');
     if(lastRows!==rows){calls.innerHTML=rows;lastRows=rows;}
-    if(active(data).length)timer=setTimeout(()=>void refresh(),1800);
+    if(waiting(data))timer=setTimeout(()=>void refresh(),1800);
   }
   function detach(){
     clearTimeout(timer);
@@ -870,7 +873,7 @@ function attachBrowserPhone(){
       if(reader!==ctrl||!mounted())return;
       error='Состояние звонков неизвестно. '+err.message;
       selection();
-      if(active(state).length)timer=setTimeout(()=>void refresh(),3500);
+      if(waiting(state))timer=setTimeout(()=>void refresh(),3500);
     }finally{
       clearTimeout(deadline);
       if(reader===ctrl)reader=null;
@@ -924,6 +927,7 @@ function attachBrowserPhone(){
         <span>${esc(selected[i].enterprise)} <span class="time">${esc(v.phone)}</span></span>
         <span class="${v.status==='ready'?'bp-live':'muted'}">${esc(labels[v.status]||'Недоступен')}</span></div>`).join('')}</div>
       ${reason?`<p class="note">${esc(reason)}</p>`:`<p class="muted sm">Нажимая «Позвонить в браузер», вы подтверждаете звонок по опубликованной версии кампании. Одновременно доступно до ${limit} линий.</p>`}
+      ${window.dualSettings?.examples(c,values?.get('dual_example')||'')||''}
       ${source?`<label class="check"><input type="checkbox" name="price" value="${esc(source.id)}" ${values?.get('price')===String(source.id)?'checked':''}>Разрешаю назвать цены из прайса «${esc(source.name||source.id)}»</label>`:''}
       ${data.stock?`<label class="check"><input type="checkbox" name="stock" ${values?.has('stock')?'checked':''}>Разрешаю проверить наличие на учебном складе без бронирования</label>`:''}
     </div>`,'Позвонить в браузер',async(form,element)=>{
@@ -931,16 +935,24 @@ function attachBrowserPhone(){
       if(reason||!mounted()||c.published_version!==data.config_version||c.published_manager_version!==data.manager_version||
         current.length!==selected.length||selected.some((v,i)=>v.contact_id!==current[i].contact_id))
         throw Error('Проверьте публикацию и выбранные контакты заново.');
+      const example=form.get('dual_example');
+      if(example&&(form.has('price')||form.has('stock')))throw Error('Для учебного примера отключите прайс и склад.');
       element.querySelector('[type=submit]').disabled=true;
       modal.close();
       await send('',{command_id,confirm:true,config_version:data.config_version,
+        ...(example?{dual_example:example}:{}),
         manager_version:data.manager_version,contact_ids:ids,
         ...(source&&form.has('price')?{source_id:source.id}:{}),
         ...(data.stock&&form.has('stock')?{check_stock:true}:{})});
     });
     modal.querySelector('[type=submit]').disabled=!!reason;
+    window.dualSettings?.bindExample(modal.querySelector('form'));
   }
-  browserPhoneView={detach,selection,refresh,confirmCall,stop(id){
+  browserPhoneView={detach,selection,refresh,confirmCall,report(id){
+    const row=list(state?.calls).find(v=>v.call_id===id);
+    if(!row?.dual_report)throw Error('Учебный отчёт ещё не готов.');
+    window.dualSettings?.training(row.dual_report);
+  },stop(id){
     if(id&&active(state).some(v=>v.call_id===id))return send('/stop',{call_id:id});
     return refresh();
   }};
@@ -1850,6 +1862,7 @@ async function handle(act,id,b) {
   if(act==='browser-refresh')return b?.closest('.bp-confirm')
     ?browserPhoneView?.confirmCall(b.form):browserPhoneView?.refresh();
   if(act==='browser-stop')return browserPhoneView?.stop(id);
+  if(act==='browser-report')return browserPhoneView?.report(id);
   if(act.startsWith('training-'))return trainingAction(act,id);
   switch(act){
     case 'journal-mode':return id==='training'?trainingPage():goPage(3);
@@ -2362,7 +2375,7 @@ function editorPage(){
     `<div class="stack legacy">${simulateView()}</div>`:
     `<div class="split"><div class="ed-primary"><div class="box pad stack">${(views[S.tab]||edScript)()}</div>${edMore()}</div>${edRail()}</div>`;
   return `<div class="pagehead between"><div><h1>ИИ-менеджеры и кампании</h1></div>
-    <div class="actions">${edButton('save','','Сохранить черновик','','btn',S.dirty?'':'disabled')}${edButton('publish','','Проверить изменения','','btn main')}</div></div>
+    <div class="actions">${window.dualSettings?.entry()||''}${edButton('save','','Сохранить черновик','','btn',S.dirty?'':'disabled')}${edButton('publish','','Проверить изменения','','btn main')}</div></div>
     <section class="ed"><div class="between ed-nav"><div class="tabs">${editorTabs.map(([key,label])=>edButton('tab',key,label,'','',`aria-pressed="${S.tab===key}"`)).join('')}</div>
     <span class="muted sm" id="ed-status" role="status">${S.dirty?'Не сохранено':esc(S.tab==='simulate'?'Публикация '+(published||'—'):status)}</span></div>
     ${main}${edSheetView()}</section>`;
@@ -2899,7 +2912,7 @@ function resultsUI(){
  const search=`<label class="search">${ic('search')}<input type="search" id="search" aria-label="Поиск по результатам" placeholder="${ref?'Поиск по отказам':'Контакт или позиция'}" value="${esc(ref?S.uxRef:f.q)}"></label>`;
  const urgent=f.urgent==='true';
  const tools=overview?'<button type="button" class="muted sm desktop" data-act="refresh" title="Обновить данные" id="ux-updated">Обновить</button>':`<div class="actions">${search}${ref?'':btn('ux-urgent','Срочно','','btn'+(urgent?' checked':''),`aria-pressed="${urgent}"`)+btn('ux-filter','Фильтры'+(count?' · '+count:''),'filter')}</div>`;
- const top=head('Результаты',controls)+`<div class="between contenthead result-tools">${uxTabs([['home','Обзор'],['board','Воронка'],['list','Таблица'],['refusals','Отказы']],S.mode,'mode')}${tools}</div>`;
+ const top=head('Результаты',(window.dualSettings?.entry('reports')||'')+controls)+`<div class="between contenthead result-tools">${uxTabs([['home','Обзор'],['board','Воронка'],['list','Таблица'],['refusals','Отказы']],S.mode,'mode')}${tools}</div>`;
  if(overview)return top+'<div id="overview" aria-busy="true"><p class="box pad" role="status">Загружаем статистику…</p></div>';
  if(S.resultError)return top+'<div id="results-error" role="alert">'+empty('Не удалось загрузить результаты',S.resultError+' Фильтры сброшены. Выгрузка недоступна до обновления данных.',button('retry-results','Загрузить заново','refresh'))+'</div>';
  const strip=ref?'':`<div class="actions filterstrip">${Object.entries(f).map(([k,v])=>uxBtn('ux-remove',k,esc(names[k]||k)+' · '+esc(word(v))+ic('x'),'','btn small')).join('')}${count?btn('reset-filters','Сбросить всё','','txtbtn'):''}</div>`;
