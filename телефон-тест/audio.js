@@ -13,6 +13,10 @@ class HandsetAudio extends AudioWorkletProcessor {
       } else if (data.reset) {
         this.epoch = data.epoch;
         this.reset(data.keepPlayback);
+      } else if (data.epoch === this.epoch && data.marker) {
+        const { id, kind } = data.marker;
+        if (kind === 'start') this.proof = { id, count: this.size, started: false };
+        if (kind === 'end' && this.proof?.id === id) this.proof.end = this.size;
       } else if (data.epoch === this.epoch && data.pcm?.byteLength === 320) {
         this.enqueue(new DataView(data.pcm));
       }
@@ -20,6 +24,7 @@ class HandsetAudio extends AudioWorkletProcessor {
   }
   reset(keepPlayback = false) {
     if (!keepPlayback) {
+      this.proof = null;
       this.read = this.size = this.fraction = 0;
       this.playing = false;
     }
@@ -29,6 +34,7 @@ class HandsetAudio extends AudioWorkletProcessor {
   enqueue(frame) {
     // Limit jitter buffering. Never replay a long backlog on a mobile wake-up.
     if (this.size + 160 > this.rx.length) {
+      this.proof = null; // Dropped samples cannot count as a complete question.
       this.read = (this.read + this.size - 320) % this.rx.length;
       this.size = 320;
     }
@@ -53,6 +59,17 @@ class HandsetAudio extends AudioWorkletProcessor {
         if (this.fraction >= 1) {
           this.fraction -= 1;
           this.read = (this.read + 1) % this.rx.length;
+          if (this.proof) {
+            const p = this.proof;
+            if (--p.count <= 0 && !p.started) {
+              p.started = true;
+              this.port.postMessage({ epoch: this.epoch, marker: { id: p.id, kind: 'start' } });
+            }
+            if (p.end !== undefined && --p.end <= 0) {
+              this.port.postMessage({ epoch: this.epoch, marker: { id: p.id, kind: 'end' } });
+              this.proof = null;
+            }
+          }
           if (!--this.size) this.playing = false;
         }
       } else out[i] = 0;

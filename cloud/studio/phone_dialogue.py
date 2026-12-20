@@ -5,12 +5,14 @@ published source for this particular call. A browser grant is never reused.
 """
 import base64
 from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
 from threading import Event, Lock
 
 from agrobot import collection
+from agrobot.dual_profile import manager_context, select_situations
 from agrobot.reference_facts import _NUMBER
 from agrobot.field_values import _number
 from agrobot.api_campaigns import Conflict, blank_blocks, key, now, version
@@ -142,6 +144,8 @@ def _brief(view):
                  script=_safe(dialogue.get('script'), 620), style=_safe(profile.get('style'), 90),
                  manager_role=_safe(profile.get('role'), 120),
                  preferences=_safe(re.split(r'(?i)\b(?:внутренняя|служебная|закрытая) (?:пометка|запись|информация)\b',str(profile.get('instructions') or ''), maxsplit=1)[0], 350))
+    if view.get('profile_assisted'):
+        brief.update(manager_context(profile))
     if view['template'] == 'blank':
         defaults = blank_blocks()['dialogue']
         for field in ('role', 'goal', 'script'):
@@ -157,11 +161,14 @@ def _brief(view):
     return brief
 
 
+_REPORTS = ThreadPoolExecutor(max_workers=3, thread_name_prefix='training-review')
+
+
 class PhoneDialogue:
     """A single call. WAV in and out is mono PCM16 at the engine's native rate."""
 
     def __init__(self, studio, service, cid, config_version, *, source_id=None,
-                 check_stock=False, manager_version=None, synthetic_observer=None):
+                 check_stock=False, manager_version=None, synthetic_observer=None, dual_example=None):
         if synthetic_observer is not None and not Path('/bench52').exists():
             raise PermissionError
         self._synthetic_observer = synthetic_observer
@@ -214,6 +221,23 @@ class PhoneDialogue:
             service.stock._current(cid, view)
             _compatible(view)
         self.session = key()
+        self.individual = None
+        self.dual_report = None
+        self.dual_pending = False
+        self._playback = None
+        self._outgoing = None
+        if dual_example is not None:
+            if dual_example not in ('repeat', 'vat', 'empty') or check_stock or source_id is not None:
+                raise ValueError('Выберите один режим телефонной беседы')
+            from agrobot.dual_dialogue import DualDialogue
+            from agrobot.dual_plan import training_map
+            reviewer = getattr(service, 'dual', None)
+            mapping = training_map(service, cid, config_version, dual_example,
+                                   dual=reviewer, session_id=self.session)
+            if mapping is not None:
+                scope = dict(campaign=cid, contact='training', attempt=self.session,
+                             profile=view['manager_version'], plan=mapping['revision'], card=mapping['card_version'])
+                self.individual = DualDialogue(mapping, scope=scope, dual=reviewer, session_id=self.session)
         self._closed = Event()
         self._turn = Lock()
         self._rid = self._rental = self._card = None
@@ -253,6 +277,9 @@ class PhoneDialogue:
     def interrupted(self):
         """Mark the outgoing turn as cut. Defer mutation until the worker is quiescent."""
         self._cut.set()
+        if self.individual is not None:
+            self.individual.interrupt()
+            self._outgoing = self._playback = None
 
     def _begin_turn(self):
         was_cut = self._cut.is_set() or self._cancel.is_set()
@@ -496,6 +523,8 @@ class PhoneDialogue:
                        style=self._brief.get('style',''), preferences=self._brief.get('preferences',''),
                        role=self._brief.get('manager_role',''))
         campaign = {k:v for k,v in self._brief.items() if v and k not in ('manager_role','preferences','style')}
+        if self.view.get('profile_assisted') or self.individual is not None:
+            campaign.update(select_situations(self.view['blocks']['dialogue'], text))
         history = self._history[-4:]
         quantities = {k:str(v) for k,v in _known_quantities([p['user'] for p in history]+[text]).items()}
         context = dict(manager=manager, campaign=campaign, quantities=quantities)
@@ -815,6 +844,59 @@ class PhoneDialogue:
         self._retries = 0
         return wav, done
 
+    def _render_individual(self, text):
+        """Qwen receives one question approved by the owner of the current draft."""
+        self._generation_stop = stop = Event()
+        for _ in range(2):
+            q = self.individual.selected
+            if q is None:
+                return self.goodbye(), True
+            from agrobot.dual_dialogue import approved_reply
+            self._current()
+            reply = approved_reply(self.studio._llm.backend, q, self.view['profile'],
+                                   self.view['blocks']['dialogue'], text, stop)
+            self._current()
+            if reply != dict(question_id=q['id'], text=q['text']) or self.individual.selected != q:
+                raise Conflict('Вопрос изменился до озвучивания')
+            if self.individual.before_audio():
+                continue
+            # This exception to the public price-text restriction is internal and
+            # limited to a readback from a scoped quote or an approved prior value.
+            if self.individual.authorizes_price(q):
+                mid = self.view['manager_id']
+                wav = self.studio.voice_result(self.service, mid, campaign_id=self.cid, text=q['text'],
+                    config_version=self.config_version, version=self.service.manager(mid)['version'],
+                    manager_version=self.view['manager_version'], _verified_price=True)[0]
+                self._current()
+                self._said = q['text']
+                if self._synthetic_observer is not None:
+                    self._synthetic_observer(q['text'])
+            else:
+                wav = self._speak(q['text'])
+            if self.individual.before_audio():
+                continue
+            if self.individual.selected != q:
+                raise Conflict('Вопрос отменён')
+            self._outgoing = q['id']
+            self.last_kind, self.last_origin = 'collection', 'card'
+            self.last_count = len(q['fields'])
+            return wav, False
+        raise Conflict('Изменилась карточка во время озвучивания')
+
+    def reviewed_turn(self, text):
+        self._outgoing = self._playback = None
+        self.individual.final(text)
+        if self.individual.stopped:
+            return self.goodbye(), True
+        return self._render_individual(text)
+
+    def bind_audio(self, pcm):
+        """Track the exact voiced PCM over both PBX legs, never elapsed time."""
+        from agrobot.dual_playback import PlaybackProof
+        if self.individual is not None and self._outgoing:
+            question, self._outgoing = self._outgoing, None
+            self._playback = PlaybackProof(self.individual, question, pcm)
+
     def respond(self, wav: bytes) -> tuple[bytes, bool]:
         with self._turn:
             was_cut = self._begin_turn()
@@ -832,6 +914,12 @@ class PhoneDialogue:
                 self._last_input = text[:240]
             self._current()
             words = _spoken_key(text)
+            if self.individual is not None and words and len(text) <= 512 and text.isprintable():
+                if _IS_BOT.search(words) and not collection._FORBID.search(words):
+                    self.individual.final(text, diversion=True)
+                    self.last_kind, self.last_count = 'identity', 0
+                    return self._speak('Я голосовой бот.'), False
+                return self.reviewed_turn(text)
             if (_END.search(words) or collection._FORBID.search(words)
                     or words in ('пока', 'все спасибо', 'закончим', 'отбой', 'отказываюсь',
                                  'закончить', 'отменяю', 'прекратите', 'не надо', 'не нужно')):
@@ -901,12 +989,32 @@ class PhoneDialogue:
                     self._history = (self._history+[dict(user=text[:240], interrupted=True)])[-4:]
                 return self._retry('Не удалось получить точный ответ. Сформулируйте, пожалуйста, по-другому.')
 
+    def _finish_report(self, review, snapshot):
+        try:
+            from agrobot.dual_final import training_report
+            self.dual_report = training_report(review.dual, review.scope, snapshot)
+        except Exception:
+            self.dual_report = dict(status='manual_review', reason='review_unavailable',
+                                    card=snapshot['card'], review=snapshot['review'], automatic_callback=False)
+        finally:
+            self.dual_pending = False
+
     def close(self):
         self._closed.set()
         if self._rid:
             with suppress(ValueError, PermissionError):
                 self.studio.cancel(self.service, self.cid, self._rid, self.session)
         with self._turn:
+            if self.individual is not None:
+                self.dual_pending = True
+                review, self.individual = self.individual, None
+                self._outgoing = self._playback = None
+                snapshot = review.close()
+                if snapshot['turns']:
+                    # Never keep the media worker, ASGI event loop or line open for review.
+                    _REPORTS.submit(self._finish_report, review, snapshot)
+                else:
+                    self.dual_pending = False
             if self._approval:
                 with suppress(ValueError, PermissionError):
                     self.studio.prices.revoke(self.service, self.cid, self._approval, self.session)

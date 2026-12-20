@@ -72,7 +72,10 @@ class Call:
     def snapshot(self):
         return dict(call_id=self.voice.id, contact_id=self.contact, phone=self.line.number,
                     status=self.status, turns=self.voice.turns, active=not self.stopped.is_set(),
-                    last_origin=self.voice.session.last_origin)
+                    last_origin=self.voice.session.last_origin,
+                    **({'dual_pending': True} if self.voice.session.dual_pending or
+                       self.stopped.is_set() and self.voice.session.individual is not None else {}),
+                    **({'dual_report': self.voice.session.dual_report} if self.voice.session.dual_report else {}))
 
     def stop(self, status):
         if not self.stopped.is_set():
@@ -113,7 +116,13 @@ class Call:
             pcm.extend(await reader.readexactly(size))
             while len(pcm) >= 320:
                 async with self.line.sending:
-                    await asyncio.wait_for(self.line.socket.send_bytes(bytes(pcm[:320])), 2)
+                    block = bytes(pcm[:320])
+                    await asyncio.wait_for(self.line.socket.send_bytes(block), 2)
+                    proof = self.voice.session._playback
+                    if proof is not None:
+                        for marker in proof.observe(block):
+                            await asyncio.wait_for(self.line.socket.send_json(dict(
+                                state='playback', call_id=self.voice.id, marker=marker)), 2)
                 del pcm[:320]
 
     async def media(self):
@@ -264,7 +273,12 @@ def install(app, service, studio):
                 else:
                     message = json.loads(event['text'])
                     if (call and type(message) == dict and message.get('call_id') == call.voice.id):
-                        call.control(message.get('op'))
+                        if message.get('op') == 'played':
+                            proof = call.voice.session._playback
+                            if proof is not None and call.ready and not call.stopped.is_set():
+                                proof.ack(message.get('marker'))
+                        else:
+                            call.control(message.get('op'))
         except (ValueError, KeyError, TimeoutError, RecursionError) as exc:
             with suppress(OSError, RuntimeError, WebSocketDisconnect):
                 reason = str(exc) if type(exc) == ValueError else 'Проверьте подключение и номер.'
@@ -325,7 +339,8 @@ def install(app, service, studio):
             for _ in range(count):
                 dialogue = PhoneDialogue(studio, service, cid, body['config_version'],
                                          source_id=body.get('source_id'), check_stock=body.get('check_stock', False),
-                                         manager_version=body['manager_version'])
+                                         manager_version=body['manager_version'],
+                                         dual_example=body.get('dual_example'))
                 voices.append(BrowserVoice(cid, dialogue))
             return voices
         except Exception:
@@ -338,7 +353,8 @@ def install(app, service, studio):
         cmd = command(body)
         ids = body.get('contact_ids')
         if (set(body)-{'command_id', 'confirm', 'config_version', 'manager_version', 'contact_ids',
-                       'source_id', 'check_stock'}
+                       'source_id', 'check_stock', 'dual_example'}
+                or 'dual_example' in body and body['dual_example'] not in ('repeat', 'vat', 'empty')
                 or type(ids) != list or not 1 <= len(ids) <= LIMIT or any(type(i) != int for i in ids)
                 or len(set(ids)) != len(ids) or type(body.get('config_version')) != int
                 or type(body.get('manager_version')) != int or type(body.get('check_stock', False)) != bool

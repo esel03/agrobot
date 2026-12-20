@@ -203,7 +203,7 @@ def _authorize(db, actor, scope, line, channel, session_id, bridge_id, rights, p
 
 
 async def run_answered(db, actor, scope, *, line, channel, websocket, bridge_id, session_id,
-                       rights, policy, pool, stt, llm, tts, approval, open_flow):
+                       rights, policy, pool, stt, llm, tts, approval, open_flow, dual=None):
     """Own exactly one accepted socket and one fresh recognizer until drained.
 
     db is a dedicated existing connection on this event loop. approval(identity)
@@ -228,6 +228,10 @@ async def run_answered(db, actor, scope, *, line, channel, websocket, bridge_id,
             flow = open_flow(who, deepcopy(access.snapshot), plan)
             _check(type(flow) is LineFlow)
             flow.validate(who)
+            if 'individual' in plan:
+                from .dual_line import attach
+                flow = attach(flow, who, plan, dual, db, actor, access.snapshot['blocks']['dialogue'])
+                flow.validate(who)
             with handoff:
                 _check(stt._backend not in _recognizers)
                 _recognizers.add(stt._backend)
@@ -258,7 +262,8 @@ async def run_answered(db, actor, scope, *, line, channel, websocket, bridge_id,
 
             dialogue = DialogueSession(pipe, pool, llm, tts, **address, current=current, clock_ms=_clock,
                                        timeout_ms=policy.model_timeout_ms, questions=flow.questions,
-                                       check_session=flow.check_session)
+                                       check_session=flow.check_session,
+                                       individual=flow.individual)
             with handoff:
                 access.live()
                 completion = speech.bind_completion(db, actor, scope)

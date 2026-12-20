@@ -146,7 +146,8 @@ class Duplex:
         if self.waiting and self.waiting[-1][1] is None:
             self.waiting.pop()  # Discard only the queued idle prompt.
         self.quiet_attempts=0
-        if self.output or self.job or self.ending:
+        if (self.output or self.job or self.ending or
+                self.session.individual is not None and self.session.individual.selected is not None):
             self.cut+=1
             self.output=memoryview(b'')
             self.ending=False
@@ -222,6 +223,8 @@ class Duplex:
                         job,self.job=self.job,None
                         if self.sent_epoch==self.epoch:
                             response,self.ending=job.result()
+                            if self.was_speech and self.session.individual is not None:
+                                self.session.bind_audio(response)
                             self.output=memoryview(response)
                             self.call.status='speaking'
                             if self.was_speech:

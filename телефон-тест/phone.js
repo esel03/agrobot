@@ -126,6 +126,12 @@ $('#ringer').onclick = () => {
 // The worklet clocks every line at 20 ms, even if permission was denied.
 // A generation number prevents old mic packets reaching the newly selected call.
 function transmit({ data }) {
+  if (data.marker) {
+    if (connected(foreground) && data.epoch === epoch && foreground.socket.readyState === WebSocket.OPEN) {
+      foreground.socket.send(JSON.stringify({ op: 'played', call_id: foreground.id, marker: data.marker }));
+    }
+    return;
+  }
   for (const line of lines.values()) {
     if (!connected(line) || line.socket.readyState !== WebSocket.OPEN) continue;
     const talk = line === foreground && data.epoch === epoch && !line.muted && microphone;
@@ -304,6 +310,12 @@ function fail(line, reason) {
   layout();
 }
 function update(line, data) {
+  if (data.state === 'playback') {
+    if (connected(line) && line.id === data.call_id && line === foreground) {
+      audio.port.postMessage({ epoch, marker: data.marker });
+    }
+    return;
+  }
   if (data.state === 'error') return fail(line, data.reason || 'Не удалось подключить номер.');
   if (data.number && data.number !== line.number) return;
   if (data.state === 'ringing') {

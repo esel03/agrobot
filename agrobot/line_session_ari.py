@@ -312,7 +312,7 @@ class MediaEndpoint:
             if not pending.finished.is_set():
                 pending.task.cancel()
 
-    async def run(self, offer, *, rights, permission, pool, stt, llm, tts, open_flow):
+    async def run(self, offer, *, rights, permission, pool, stt, llm, tts, open_flow, dual=None):
         """Consume the exact locally prepared offer once, never auto-retry."""
         _check(type(offer) is MediaOffer and type(rights) is dispatch.LiveRights and callable(permission))
         who = offer.identity
@@ -326,7 +326,7 @@ class MediaEndpoint:
             _active.add(key)
         try:
             return await self._run(offer, db, line, control, actor, scope, rights, permission,
-                                   pool, stt, llm, tts, open_flow)
+                                   pool, stt, llm, tts, open_flow, dual)
         except CleanupRequired:
             with handoff:
                 _uncertain[key] = offer, line._url, line.route
@@ -340,7 +340,7 @@ class MediaEndpoint:
                 _active.discard(key)
 
     async def _run(self, offer, db, line, control, actor, scope, rights, permission,
-                   pool, stt, llm, tts, open_flow):
+                   pool, stt, llm, tts, open_flow, dual):
         who, policy = offer.identity, offer.policy
 
         def approve(identity):
@@ -385,7 +385,7 @@ class MediaEndpoint:
             return await run_answered(db, actor, scope, line=line, channel=channel, websocket=ws,
                                       bridge_id=who.bridge_id, session_id=who.session_id,
                                       rights=rights, policy=policy, pool=pool, stt=stt, llm=llm,
-                                      tts=tts, approval=approve, open_flow=existing)
+                                      tts=tts, approval=approve, open_flow=existing, dual=dual)
         except (LineDenied, VoiceReview, asyncio.CancelledError):
             raise
         except Exception:

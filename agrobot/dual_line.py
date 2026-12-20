@@ -1,0 +1,155 @@
+"""Attach a checked individual map to the existing ARI state and receiver."""
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timezone
+
+from .dual_dialogue import DualDialogue, _address, approved_reply
+from .question_session import QuestionSession
+from .question_state import Context, Event, Question
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+class LineQuestions:
+    """No media or model ownership here. Never infer delivery from synthesis."""
+
+    def __init__(self, who, plan, dual, *, db=None, actor=None, script=None):
+        if (who.manager_version != plan['manager_version'] or who.config_version != plan['config_version']
+                or who.revision != plan['revision'] or dual and dual.owner != who.owner_id):
+            raise ValueError('incompatible dialogue scope')
+        self.who, self.db, self.actor = who, db, actor
+        self.script = deepcopy(script or {})
+        self.address = dict(attempt_id=who.attempt_id, line_id=who.line_id, session_id=who.session_id)
+        scope = dict(campaign=who.campaign_id, contact=who.contact_id, attempt=who.attempt_id,
+                     card=plan['card_version'], plan=plan['revision'], profile=who.manager_version)
+        self.dialogue = DualDialogue(plan, scope=scope, dual=dual, session_id=who.session_id)
+        self.questions = QuestionSession(owner_id=who.owner_id, campaign_id=who.campaign_id,
+                                         contact_id=who.contact_id, **self.address)
+        self._closed = False
+        self.event = self.row = None
+
+    def _project(self):
+        old = self.questions.state
+        # The previous question remains in history. Release its exact playback
+        # before admitting the next candidate, including an interrupted one.
+        ctx = Context(False, False, False, set(old.open_ids()), (), False)
+        if old.active and old.active.status == 'waiting':
+            a = old.active
+            self.questions.apply(Event('processed', None, a.question_id, a.response_id, a.generation),
+                                 ctx, **self.address)
+        if old.answer_owner:
+            self.questions.apply(Event('processed', None, *old.answer_owner), ctx, **self.address)
+        if old.open_ids():
+            self.questions.apply(Event('select'), ctx, **self.address)
+        q = self.dialogue.selected
+        self.row = None
+        if not q:
+            return
+        table, field = _address(q['path'])
+        source = {k: self.event[k] for k in ('turn_id', 'revision', 'text')}
+        question = Question(q['id'], table, q['item_id'], field, source, self.event['turn_id'], 'clarification')
+        self.questions.apply(Event('enqueue', question), ctx, **self.address)
+        self.row = dict(question_id=q['id'], text=q['text'], table_key=table, item_id=q['item_id'],
+                        field=field, source=source)
+
+    def final(self, event):
+        if (event.get('kind') != 'final' or any(event.get(k) != v for k, v in self.address.items())
+                or self._closed):
+            raise ValueError('foreign final')
+        seen = self.dialogue._seen.get(event['turn_id'])
+        if seen is not None:
+            if seen != (event['revision'], event['text']):
+                raise ValueError('conflicting final')
+            return False
+        if self.dialogue.stopped:
+            return False
+        self.dialogue.final(event['text'], turn_id=event['turn_id'], revision=event['revision'])
+        self.event = deepcopy(event)
+        self._project()
+        if self.dialogue.stopped == 'do_not_call' and self.db is not None:
+            from .refusals import RefusalStore
+            who = self.who
+            receipt = RefusalStore(self.db, _now).apply_refusal(self.actor, dict(
+                scope=dict(owner_id=who.owner_id, campaign_id=who.campaign_id, run_id=who.run_id),
+                contact_id=int(who.contact_id), attempt_id=who.attempt_id, reason='do_not_call',
+                quote=event['text'], occurred_at=_now().isoformat(),
+                event_id=f'dual-refusal-{who.attempt_id}-{event["turn_id"]}'))
+            if receipt.get('outcome') != 'applied':
+                raise ValueError('refusal requires reconciliation')
+        return True
+
+    def generate(self, backend, request, stop):
+        # The LLM only sees the approved current question, never evidence IDs.
+        selected = self.dialogue.selected
+        if not selected or not request['clarifications']:
+            raise ValueError('no approved question')
+        q = request['clarifications'][0]
+        if (q['question_id'], q['text']) != (selected['id'], selected['text']):
+            raise ValueError('wrong selected question')
+        reply = approved_reply(backend, selected, self.dialogue.plan['profile'], self.script,
+                               request['final']['text'], stop)
+        return dict(reply, kind='question', references=[])
+
+    def frame(self, permit):
+        if self.dialogue.before_audio():
+            return False
+        if not self.row or self.row['text'] != permit['text']:
+            raise ValueError('unapproved question')
+        if not self.dialogue.sent(permit['question_id'], permit['response_id']):
+            raise ValueError('wrong response')
+        return True
+
+    def reselect(self):
+        self._project()
+
+    def update(self, view):
+        if self.event is None:
+            return view
+        from .dual_profile import manager_context
+        voice = manager_context(self.dialogue.plan['profile'])
+        prompt = str(view.get('prompt', '')) + '\n' + str(voice)
+        return dict(view, question=None, clarifications=[deepcopy(self.row)] if self.row else [],
+                    references=[], resolved=[], prompt=prompt, schema=self.dialogue.schema,
+                    can_speak=view.get('can_speak') is True and bool(self.row))
+
+    def capture(self):
+        if not self._closed:
+            self._closed = True
+            snap = self.dialogue.close()
+            if self.db is not None and self.dialogue.dual is not None:
+                from .dual_final import capture
+                from . import completion
+                from .storage import begin_write
+                who = self.who
+                # stop() freezes the state before close_input. A line_ended ARI
+                # event may precede the media drain; it must not erase evidence.
+                with self.db:
+                    begin_write(self.db)
+                    row = self.db.execute('SELECT run,job_id FROM attempts WHERE attempt_id=?',
+                                          (who.attempt_id,)).fetchone()
+                    active = row and completion._load(self.db, {'id': row['run']}, row, current=True)
+                    if (not active or not completion._current(active)
+                            or active['attempt_id'] != who.attempt_id or active['dispatch_id'] != who.dispatch_id
+                            or active['reservation_id'] != who.reservation_id or active['line_id'] != who.line_id
+                            or active['media_session_id'] != who.session_id or active['call_id'] != who.call_id
+                            or active['input_closed'] or active['packet'] or active['voice_drained_at']):
+                        raise ValueError('expired line evidence')
+                    capture(self.db, self.dialogue.dual, self.dialogue.scope, snap)
+
+
+def attach(flow, who, plan, dual, db, actor, script):
+    from .dual_plan import session_map
+    checked = session_map(plan, who=who)
+    if checked is None:
+        return flow
+    mapped = LineQuestions(who, checked, dual, db=db, actor=actor, script=script)
+
+    def turn(event):
+        if mapped.final(event):
+            # Existing callers keep their scoped transcript and authorizations.
+            flow.on_final(event)
+
+    return replace(flow, questions=mapped.questions, current=lambda: mapped.update(flow.current()),
+                   on_final=turn, check_session=None, individual=mapped)

@@ -296,7 +296,7 @@ _END = object()
 
 class DialogueSession:
     def __init__(self, pipeline, pool, llm, tts, *, attempt_id, session_id, line_id,
-                 current, clock_ms, timeout_ms, questions=None, check_session=None):
+                 current, clock_ms, timeout_ms, questions=None, check_session=None, individual=None):
         require_int(timeout_ms, 'timeout_ms', 1)
         self._scope = dict(attempt_id=attempt_id, session_id=session_id, line_id=line_id)
         if not all(map(_text, self._scope.values())):
@@ -305,6 +305,9 @@ class DialogueSession:
             raise ValueError('Foreign question session')
         if check_session is not None and check_session.questions is not questions:
             raise ValueError('Foreign check session')
+        if individual is not None and individual.questions is not questions:
+            raise ValueError('Foreign individual session')
+        self._individual = individual
         self._checks = check_session
         self._questions = questions
         pipeline.claim_dialogue(session_id, self)
@@ -362,6 +365,12 @@ class DialogueSession:
             self._delivery(self._sent, 'delivery_unknown')
             self._sent = None
         completion = self._pipe.completion
+        if self._individual is not None:
+            try:
+                self._individual.capture()
+            except Exception:
+                # A failed extra proof must never suppress local capture or socket teardown.
+                self.trace.append(dict(kind='individual_capture_failed', at_ms=self._clock()))
         checked = None
         if self._checks is not None:
             checked = self._checks.close(publish_result=completion is None)
@@ -805,7 +814,11 @@ class DialogueSession:
             return await self._abort(work, cap['reason'])
         try:
             async with asyncio.timeout(self._timeout):
-                answer = await self._run(work, 'llm', self._llm.generate, deepcopy(request), work.stop)
+                if self._individual is None:
+                    answer = await self._run(work, 'llm', self._llm.generate, deepcopy(request), work.stop)
+                else:
+                    answer = await self._run(work, 'llm', self._individual.generate,
+                                             self._llm.backend, deepcopy(request), work.stop)
         except asyncio.CancelledError:
             await self._abort(work, 'cancelled')
             raise
@@ -909,6 +922,15 @@ class DialogueSession:
                         return await self._abort(work, 'invalid_end')
                     if not await self._pipe.wait_space(*work.key) or not self._allowed(work):
                         break
+                    if count == 0 and self._individual is not None and not self._individual.frame(permit):
+                        # No frame has reached the sender. Discard only this synthesis, without
+                        # advancing the VAD epoch. Reuse the same authoritative ASR final.
+                        self._pipe.withdraw_read(self, work.target, only_unstarted=True)
+                        if self._active is work or not await self._pipe.wait_clear():
+                            return _reject('flush_unconfirmed')
+                        self._retry_turn = final_turn = work.address['turn_id']
+                        self._record(work, 'individual_reselect', source_turn=final_turn)
+                        return _reject('individual_reselect')
                     if not self._pipe.enqueue(*work.key, count, pcm):
                         return await self._abort(work, 'frame_rejected')
                     count += 1

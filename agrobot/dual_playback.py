@@ -1,0 +1,49 @@
+"""Training receipts. PBX output, delivery to socket, and player drain are distinct."""
+from uuid import uuid4
+
+
+class PlaybackProof:
+    """Match the two SLIN legs for this question, then wait for the foreground player.
+
+    Any changed or missing frame invalidates the chain. Neither an Asterisk
+    write nor a timeout can produce a delivery receipt by itself.
+    """
+
+    def __init__(self, dialogue, question_id, pcm):
+        self.dialogue = dialogue
+        self.question = question_id
+        self.response = uuid4().hex
+        self.index = self.acks = 0
+        self.valid = dialogue.sent(question_id, self.response)
+        self.frames = [pcm[n:n+320].ljust(320, b'\0') for n in range(0, len(pcm), 320)]
+        voiced = [i for i, block in enumerate(self.frames) if block != bytes(320)]
+        self.frames = self.frames[voiced[0]:voiced[-1]+1] if voiced else []
+        self.marks = []
+
+    def observe(self, block):
+        if not self.valid or self.index >= len(self.frames):
+            return ()
+        if self.frames[self.index] != block:
+            if self.index:
+                self.valid = False
+                self.frames = []
+            return ()
+        self.index += 1
+        kinds = []
+        if self.index == 1:
+            kinds.append('start')
+        if self.index == len(self.frames):
+            kinds.append('end')
+            self.frames = []
+        out = [dict(id=self.response, kind=kind) for kind in kinds]
+        self.marks.extend(out)
+        return out
+
+    def ack(self, mark):
+        if not self.valid or self.acks >= len(self.marks) or mark != self.marks[self.acks]:
+            return False
+        kind = ('playback_started', 'playback_done')[self.acks]
+        if not self.dialogue.playback(kind, self.question, self.response):
+            return False
+        self.acks += 1
+        return True

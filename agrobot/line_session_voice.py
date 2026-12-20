@@ -55,6 +55,7 @@ class LineFlow:
     player: Callable
     wait_empty: Callable
     check_session: object = None
+    individual: object = None
 
     def validate(self, who):
         _need(type(self.questions) is QuestionSession
@@ -125,6 +126,8 @@ async def _receipts(flow, who, pipe, speech, dialogue, permit, clock):
                                  Context(False, False, False, set(), (), False), **_address(who))
             wanted = 'playing' if kind == 'playback_started' else 'waiting'
             _need(flow.questions.playback_status(question, pair) == wanted)
+            if flow.individual is not None:
+                _need(flow.individual.dialogue.playback(kind, question, key['response_id']))
         dialogue.trace.append(dict(key, kind=kind, event_id=proof['event_id'], at_ms=start))
         if kind == 'playback_started':
             await speech.event('own_speech', clock(), **_address(who))
@@ -139,6 +142,16 @@ async def _receipts(flow, who, pipe, speech, dialogue, permit, clock):
 
 
 async def _respond(access, pipe, speech, dialogue, flow, final, clock):
+    # A provider completion may change the next question once before frame zero.
+    # No second submission of the underlying turn or its evidence.
+    retry = await _render(access, pipe, speech, dialogue, flow, final, clock)
+    if retry and flow.individual is not None and speech.published(final) and not pipe.revoked.is_set():
+        flow.individual.reselect()
+        if flow.individual.row is not None:
+            _need(not await _render(access, pipe, speech, dialogue, flow, final, clock))
+
+
+async def _render(access, pipe, speech, dialogue, flow, final, clock):
     _need(speech.published(final))
     state = dialogue._current()
     _need(type(state.get('prompt')) is str and state.get('final_text') == final['text'])
@@ -158,6 +171,8 @@ async def _respond(access, pipe, speech, dialogue, flow, final, clock):
             if delivery in done:
                 delivery.result()
             result = await play
+            if result.get('reason') == 'individual_reselect':
+                return True
             _need(result.get('status') == 'synthesized')
             await delivery
     finally:
@@ -191,6 +206,8 @@ async def _receive(access, pipe, speech, dialogue, flow, clock):
                 if kind == 'speech_started' and response is not None:
                     # VAD already invalidated the exact target in AudioPipeline.
                     # Stop any pending wait for its player receipt as well.
+                    if flow.individual is not None:
+                        flow.individual.dialogue.interrupt()
                     response.cancel()
                     await asyncio.gather(response, return_exceptions=True)
                     response = None
@@ -198,6 +215,12 @@ async def _receive(access, pipe, speech, dialogue, flow, clock):
                     continue
                 _need(response is None and speech.published(event))
                 flow.on_final(deepcopy(event))
+                if flow.individual is not None and flow.individual.dialogue.stopped:
+                    # RefusalStore already owns do_not_call and its cancellation.
+                    if flow.individual.dialogue.stopped != 'do_not_call':
+                        access.live()
+                        await asyncio.to_thread(access.line.hangup, access.identity.line_id)
+                    return
                 access.live()
                 state = flow.view(access.identity, stopped=False)
                 _need(_matches(state, {k: event[k] for k in ('turn_id', 'revision', 'playback_epoch')})
