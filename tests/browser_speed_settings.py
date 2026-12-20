@@ -166,6 +166,26 @@ def diagnose(ctx, directory, studio):
             sleep(.01)
         assert not active.speed.map and not active.speed.counts['first_sent']
         assert all(entry.audio is None for entry in entries)
+        with p.expect_response(url) as refreshed:
+            p.locator('[data-speed-reload]').click()
+        assert refreshed.value.ok
+        counts=refreshed.value.json()['counters']
+        p.get_by_text('Настройки обновлены.',exact=True).wait_for()
+        assert not counts['engine'] and not counts['studio']
+        assert not counts['browser'].get('first_sent')
+        assert counts['browser'].get('miss',0)==active.speed.counts['miss']
+        assert all(type(total) is int and total>=0 for total in counts['browser'].values())
+        for channel in ('studio','browser','engine'):
+            details=p.locator(f'[data-speed-channel={channel}] details')
+            assert details.count()==int(bool(counts[channel]))
+            if counts[channel]:
+                details.locator('summary').click()
+                summary=details.inner_text()
+                assert 'Промахи · '+str(counts[channel].get('miss',0)) in summary
+                assert 'Воспроизведено полностью · 0' in summary
+                assert 'Обычный ответ · 0' in summary and 'Ранний звук · 0' in summary
+                assert all(k not in summary for k in (cid,mid,'Илья','Проверка режимов'))
+        print('Diagnostics after reload',counts,flush=True)
         assert not session('browser').speed.enabled
         assert not session('studio').speed.enabled
         assert q.campaign(cid)['published_version']==version

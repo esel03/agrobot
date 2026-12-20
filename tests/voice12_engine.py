@@ -77,6 +77,8 @@ class Payload:
         self.speed = None
         self.pair = self.token = None
         self.held = {}
+        self.previous = self.previous_first = None
+        self.previous_done = False
         self.resample = None
 
     async def reset(self):
@@ -86,18 +88,20 @@ class Payload:
                 await asyncio.sleep(.003)
         self.case.receiver = True
 
-    async def input(self):
-        raw = self.case.wav.read_bytes()
-        if sha256(raw).hexdigest()!=self.case.row['sha256']:
+    async def input(self, path=None, row=None):
+        path,row=path or self.case.wav,row or self.case.row
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest()!=row['sha256']:
             raise ValueError('Изменился WAV')
-        with wave.open(str(self.case.wav)) as stream:
+        with wave.open(str(path)) as stream:
             if stream.getparams()[:3] != (1,2,16000):
                 raise ValueError('Ожидается PCM16 mono 16 kHz')
             pcm = stream.readframes(stream.getnframes())
         if len(pcm)%FRAME_BYTES:
             raise ValueError('Неполный входной кадр')
         start = monotonic_ns()
-        end = self.case.row['physical_end']*2
+        end = row['physical_end']*2
+        onset = row['speech_samples'][0][0]*2
         for offset in range(0,len(pcm),FRAME_BYTES):
             due = start + (1+offset//FRAME_BYTES)*20_000_000
             await asyncio.sleep(max(0,(due-monotonic_ns())/1e9))
@@ -106,10 +110,63 @@ class Payload:
             now = monotonic_ns()
             if offset == 0:
                 self.trace.mark('rx_start',now-20_000_000)
+            if self.previous and not self.previous_done and offset <= onset < offset+FRAME_BYTES:
+                resume=now-(offset+FRAME_BYTES-onset)*31250
+                self.trace.mark('resumed',resume,response_id=self.previous[0])
+                self.trace.mark('barge_in',resume,response_id=self.previous[0])
             if offset < end <= offset+FRAME_BYTES:
                 self.trace.mark('physical_end',now-(offset+FRAME_BYTES-end)*31250)
                 self.trace.mark('rx_last_voice',now)
             self.frames.put_nowait(pcm[offset:offset+FRAME_BYTES])
+
+    async def prelude(self,consumer,deadline):
+        """Сверка в той же сессии, по настоящей реплике, с квитанцией именно этого плеера."""
+        from voice12_prelude import prelude
+        path, row = prelude(self.case.wav.parent)
+        complete = self.case.row['prior']=='price_check_heard'
+        if self.flow.individual is None:
+            raise ValueError('У этой линии нет индивидуальной сверки')
+        async with asyncio.timeout(deadline):
+            await self.input(path,row)
+            while not consumer.done():
+                proof = self.pair
+                events = self.flow.individual.dialogue.deliveries
+                found = next((e for e in events if proof and e['response_id']==proof[0]
+                              and e['kind']=='playback_started' and e['generation']==proof[1]), None)
+                if found and self.first and self.sink.audible(after=self.first):
+                    if not any(f['field']=='offers.price' and f['item_id']=='P1' and f['value']==15000
+                               for f in found['fields']):
+                        break
+                    done = any(e['kind']=='playback_done' and e['response_id']==proof[0]
+                               and e['generation']==proof[1] for e in events)
+                    if complete and not done:
+                        await asyncio.sleep(.005)
+                        continue
+                    if not complete and (done or self.done.is_set()):
+                        break
+                    self.previous = proof
+                    self.previous_done = done
+                    self.previous_first = self.first
+                    self.first = None
+                    self.done.clear()
+                    self.trace.begin_control()
+                    return
+                await asyncio.sleep(.005)
+        raise ValueError('Нет подтверждённой сверки по первой партии')
+
+    def check_prior(self):
+        if not self.previous or self.previous_done:
+            return
+        delivery = self.flow.individual.dialogue.deliveries
+        relevant = [e['kind'] for e in delivery if e['response_id']==self.previous[0]
+                    and e['generation']==self.previous[1]]
+        if 'playback_aborted' not in relevant or 'playback_done' in relevant:
+            self.trace.mark('miss',reason='previous_answer_not_cut')
+            self.case.quality = False
+        previous = [tick for tick in self.sink.audible(self.previous_first)
+                    if self.first is None or tick<self.first]
+        if previous:
+            self.trace.mark('last_heard',previous[-1],response_id=self.previous[0])
 
     async def recv(self):
         return await self.frames.get()
@@ -122,7 +179,7 @@ class Payload:
         if self.pair != key:
             self.pair = key
             self.sink.marker(key[0],'start',key[1])
-        if self.first is None and audioop.rms(narrow,2)>=32:
+        if self.first is None and key!=self.previous and audioop.rms(narrow,2)>=32:
             self.first = monotonic_ns()
             if not self.speed or not self.speed.enabled:
                 self.trace.mark('first_sent',self.first,**self.hold(self.response))
@@ -386,14 +443,19 @@ async def one(case,runner,sink,pool):
         raise ValueError('Изменились параметры замера')
     tasks = []
     try:
-        # Не приписываем произнесённую сверку без независимой пробы.
-        if case.row['prior'].startswith('price_check') or case.row['interrupt']:
-            probe.mark('miss',reason='prior_playback_required')
-            case.receiver = False
-            return
         await pipe.start()
-        drive = asyncio.create_task(wire.input())
         consumer = asyncio.create_task(_receive(access,pipe,speech,dialogue,flow,ms))
+        tasks = [consumer]
+        if case.row['prior'].startswith('price_check') or case.row['interrupt']:
+            try:
+                await wire.prelude(consumer,runner.options.deadline)
+            except Exception:
+                probe.begin_control()
+                probe.mark('miss',reason='prior_playback_required')
+                case.receiver = False
+                case.quality = False
+                return
+        drive = asyncio.create_task(wire.input())
         done = asyncio.create_task(wire.done.wait())
         tasks = [drive,consumer,done]
         async with asyncio.timeout(runner.options.deadline):
@@ -404,7 +466,12 @@ async def one(case,runner,sink,pool):
                 await asyncio.sleep(.035)
                 if consumer.done():
                     consumer.result()
-            await drive
+            if (consumer.done() and flow.individual is not None and flow.individual.dialogue.stopped
+                    and any(e['event']=='physical_end' for e in probe.events) and not drive.done()):
+                # Не подавать оставшуюся тишину в уже закрытую сторону соединения.
+                drive.cancel()
+            else:
+                await drive
     except Exception as error:
         probe.mark('miss',reason=type(error).__name__)
         case.quality = False
@@ -419,7 +486,8 @@ async def one(case,runner,sink,pool):
             if ev['kind'] not in ('generate','draft_checked','authorized','voice','sent','playback_started',
                                   'playback_done','commit','play','release','waiting'):
                 probe.mark('miss',reason=ev['kind'])
-        if wire.first and wire.response:
+        wire.check_prior()
+        if case.receiver and wire.first and wire.response:
             wire.observe()
         if not wire.done.is_set() and case.row['response']:
             probe.mark('unserved')
@@ -428,9 +496,10 @@ async def one(case,runner,sink,pool):
         # Никаких данных реальных звонков. Нельзя считать совпадение статусов оценкой речи.
         received = speech.final_sources()
         approvals = [dict(response=pair[0],generation=pair[1],answer=text)
-                     for pair,text in wire.held.items()]
+                     for pair,text in wire.held.items() if pair!=wire.previous]
         print(json.dumps(dict(id=case.row['id'],attempt=who.attempt_id,
                               final=[item[3] for item in received],approvals=approvals,revisions=speech.revisions,
+                              prior_response=wire.previous, prior_done=wire.previous_done,
                               played=wire.done.is_set(),lost_frames=stats.rx.dropped_frames,
                               reasons=[v['reason'] for v in probe.events if v['event']=='miss' and 'reason' in v],
                               answers=[e['kind'] for _,e in wire.sink.receipts() if e['id'] in

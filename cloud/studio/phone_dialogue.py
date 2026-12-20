@@ -985,12 +985,21 @@ class PhoneDialogue:
 
     def reviewed_turn(self, text):
         self._outgoing = self._playback = None
+        if self.individual.stopped=='busy':
+            # A refusal interrupting the farewell supersedes the earlier busy reason.
+            self.individual.terminal_final(text,turn_id=str(self._guard_turn or key()),
+                                           revision=self._stream_rev)
+            self.speed.invalidate('closed')
+            return b'', True
         if self._guard_turn is not None:
             from agrobot.speed_draft import capture
             capture(self.speed,self.individual,self.view['blocks']['dialogue'])
             self.individual.final(text,turn_id=str(self._guard_turn),revision=self._stream_rev)
         else:
             self.individual.final(text)
+        if self.individual.stopped=='do_not_call':
+            self.speed.invalidate('do_not_call')
+            return b'', True
         if self.individual.stopped:
             return self.goodbye(), True
         return self._render_answer(text)
