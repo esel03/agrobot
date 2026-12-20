@@ -28,6 +28,7 @@ class LineQuestions:
         self.questions = QuestionSession(owner_id=who.owner_id, campaign_id=who.campaign_id,
                                          contact_id=who.contact_id, **self.address)
         self._closed = False
+        self._busy_turn = None
         self._epochs = []
         self.event = self.row = None
 
@@ -65,8 +66,13 @@ class LineQuestions:
                 raise ValueError('conflicting final')
             return False
         if self.dialogue.stopped:
-            return False
-        self.dialogue.final(event['text'], turn_id=event['turn_id'], revision=event['revision'])
+            if not self.dialogue.terminal_final(event['text'], turn_id=event['turn_id'],
+                                               revision=event['revision']):
+                return False
+        else:
+            self.dialogue.final(event['text'], turn_id=event['turn_id'], revision=event['revision'])
+            if self.dialogue.stopped == 'busy':
+                self._busy_turn = event['turn_id']
         self.event = deepcopy(event)
         self._epochs.append(event.get('playback_epoch'))
         if not self.dialogue.free:
@@ -100,7 +106,18 @@ class LineQuestions:
                                request['final']['text'], stop)
         return dict(reply, kind='question', references=[])
 
+    def closing(self, turn):
+        return bool(turn and turn == self._busy_turn and self.dialogue.stopped == 'busy'
+                    and not self._closed and self.event and self.event['turn_id'] == turn)
+
     def frame(self, permit, *, checked=False):
+        if permit.get('kind') == 'goodbye':
+            from .dual_free import GOODBYE
+            return (self.closing(permit.get('turn_id')) and permit.get('text') == GOODBYE
+                    and permit.get('question_id') is None and permit.get('references') == []
+                    and self.dialogue.send_goodbye(permit['response_id'], permit['playback_epoch']))
+        if self.dialogue.stopped:
+            return False
         if self.dialogue.free:
             if permit['kind'] != 'free':
                 return True  # Original question or independently authorized reference.
@@ -126,7 +143,8 @@ class LineQuestions:
         prompt = str(view.get('prompt', '')) + '\n' + str(voice)
         return dict(view, question=None, clarifications=[deepcopy(self.row)] if self.row else [],
                     references=[], resolved=[], prompt=prompt, schema=self.dialogue.schema,
-                    can_speak=view.get('can_speak') is True and bool(self.row))
+                    can_speak=view.get('can_speak') is True and
+                    (bool(self.row) or self.closing(self.event['turn_id'])))
 
     def capture(self, finals):
         if not self._closed:

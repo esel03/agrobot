@@ -130,7 +130,7 @@ async def _receipts(flow, who, pipe, speech, dialogue, permit, clock):
             _need(flow.questions.playback_status(question, pair) == wanted)
             if flow.individual is not None and not flow.individual.dialogue.free:
                 _need(flow.individual.dialogue.playback(kind, question, key['response_id'], generation=pair[1]))
-        elif flow.individual is not None and permit['kind']=='free':
+        elif flow.individual is not None and permit['kind'] in ('free','goodbye'):
             _need(flow.individual.dialogue.playback(kind, pair[0], pair[0], generation=pair[1]))
         dialogue.trace.append(dict(key, kind=kind, event_id=proof['event_id'], at_ms=start))
         if kind == 'playback_started':
@@ -195,11 +195,19 @@ async def _render(access, pipe, speech, dialogue, flow, final, clock):
 
 async def _receive(access, pipe, speech, dialogue, flow, clock):
     turn, response = uuid4().hex, None
+    closing = False
     try:
         while not pipe.revoked.is_set():
             if response is not None and response.done():
                 response.result()
                 response = None
+            if closing and not response and not pipe.stats().rx.queued_frames:
+                # A new voiced turn can still contain a do-not-call request.
+                current = speech._turn
+                if current is None or not current.speech or current.turn_id in speech._finals:
+                    access.live()
+                    await asyncio.to_thread(access.line.hangup, access.identity.line_id)
+                    return
             events = await speech.consume(turn, pipe.minimum_epoch)
             if pipe.revoked.is_set():
                 break
@@ -230,10 +238,13 @@ async def _receive(access, pipe, speech, dialogue, flow, clock):
                 flow.on_final(deepcopy(event))
                 if flow.individual is not None and flow.individual.dialogue.stopped:
                     # RefusalStore already owns do_not_call and its cancellation.
-                    if flow.individual.dialogue.stopped != 'do_not_call':
+                    if flow.individual.dialogue.stopped == 'do_not_call':
+                        return
+                    if not flow.individual.closing(event['turn_id']):
                         access.live()
                         await asyncio.to_thread(access.line.hangup, access.identity.line_id)
-                    return
+                        return
+                    closing = True
                 access.live()
                 state = flow.view(access.identity, stopped=False)
                 _need(_matches(state, {k: event[k] for k in ('turn_id', 'revision', 'playback_epoch')})

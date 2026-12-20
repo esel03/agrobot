@@ -733,6 +733,20 @@ class DialogueSession:
                 or not all(_same(state[k], v) for k, v in inputs.items()) or type(context) is not str
                 or not all(type(v) is list for v in (clarifications, references, resolved))):
             return _reject('stale_final')
+        if self._individual is not None and self._individual.dialogue.stopped:
+            # Busy is a terminal local decision. Only the same technical closing
+            # as Studio may pass through the normal delivery and barge-in gates.
+            from .dual_free import GOODBYE
+            if (not self._individual.closing(turn) or self._active or self._sent or turn in self._seen
+                    or not self._pipe.bind_dialogue_epoch(self, state['playback_epoch'])):
+                return _reject('closed')
+            self._seen[turn] = identity
+            address = dict(self._scope, turn_id=turn, revision=final['revision'], response_id=uuid4().hex,
+                           playback_epoch=final['playback_epoch'], card_version=state['card_version'])
+            work = self._active = _Response(address, state, deepcopy(final))
+            work.draft = dict(address, kind='goodbye', question_id=None, references=[], text=GOODBYE)
+            self._record(work, 'draft_checked', references=[], question_id=None)
+            return dict(status='proposed', reason=None, draft=deepcopy(work.draft))
         questions = clarifications + ([] if question is None else [question])
         if any(type(q) is not dict or not all(_text(q.get(k)) for k in ('field', 'text', 'question_id'))
                for q in questions):

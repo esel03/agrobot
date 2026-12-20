@@ -799,6 +799,35 @@ class DualDialogue:
             self._submit(turn)
             return self._select()
 
+    def terminal_final(self, text, *, turn_id, revision):
+        """Keep speech interrupting a busy farewell. Only contact refusal can still act."""
+        with self.lock:
+            if self.closed or self.stopped != 'busy' or turn_id in self._seen:
+                return False
+            if (type(text) is not str or not text.strip() or len(text)>2048 or not text.isprintable()
+                    or type(turn_id) is not str or not turn_id or type(revision) is not int or revision<0):
+                raise ValueError('invalid terminal transcript')
+            self.interrupt()
+            self._seen[turn_id] = revision, text
+            self.turns.append(dict(turn_id=turn_id, number=len(self.turns)+1, revision=revision,
+                                   role='subscriber', text=text))
+            if _FORBID.search(words(text)):
+                self.stopped = 'do_not_call'
+            return True
+
+    def send_goodbye(self, response_id, generation):
+        """One neutral closing notification, no questions and no callback permission."""
+        from .dual_free import GOODBYE
+        with self.lock:
+            if (self.closed or self.stopped != 'busy' or self._selected
+                    or any(d.get('reason') == 'goodbye' for d in self.deliveries)
+                    or type(response_id) is not str or not response_id.strip()
+                    or type(generation) is not int or generation < 0):
+                return False
+            self._selected = dict(id=response_id, path=None, item_id=None, text=GOODBYE,
+                                  reason='goodbye', fields=[], response_id=None, started=False)
+            return self.sent(response_id, response_id, generation=generation)
+
     def before_audio(self):
         """Single re-selection, before the first frame only. Never wait for a worker."""
         with self.lock:
@@ -879,7 +908,8 @@ class DualDialogue:
             self.deliveries.append(dict(question_id=q['id'], response_id=response_id, text=q['text'],
                                         kind=kind, generation=q['generation'],
                                         fields=deepcopy(q['fields']), turn_number=len(self.turns),
-                                        path=q['path'], item_id=q['item_id']))
+                                        path=q['path'], item_id=q['item_id'],
+                                        **({'reason':'goodbye'} if q['reason']=='goodbye' else {})))
             return True
 
     def interrupt(self):
