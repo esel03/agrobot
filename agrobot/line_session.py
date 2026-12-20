@@ -82,14 +82,25 @@ def _plan(db, record, event_id):
         JOIN attempt_events e ON e.run=p.run AND e.event_id=:event_id
             AND e.kind='dispatch' AND e.outcome='applied' AND e.attempt_id=:attempt_id
             AND e.line_id=:line_id AND json_extract(e.request,'$.payload.revision')=p.revision
+            AND (p.purpose!='call_plan' OR (
+                json_extract(e.request,'$.payload.job_id')=p.job_id
+                AND json_extract(e.request,'$.payload.reservation_id')=p.reservation_id
+                AND json_extract(e.request,'$.payload.admission_version')=p.admission_version
+                AND json_extract(e.request,'$.payload.claim_version')=p.claim_version
+                AND json_extract(e.request,'$.payload.plan_version')=p.plan_version
+                AND json_extract(e.request,'$.payload.snapshot_id')=p.snapshot_id))
         WHERE p.run=:run AND p.job_id=:job_id AND p.status='ready'
             AND p.snapshot_id=:snapshot_id AND p.plan_version=:plan_version
             AND p.admission_version=:reservation_version AND p.reservation_id=:reservation_id
             AND p.claim_version=:claim_version""", dict(record, event_id=event_id)).fetchall()
     _check(len(row) == 1)
     plan = json.loads(row[0]['plan'])
-    _check(type(plan) is dict and type(plan.get('facts')) is list and plan['facts']
-           and type(plan.get('questions')) is list)
+    _check(type(plan) is dict and type(plan.get('facts')) is list and type(plan.get('questions')) is list)
+    if not plan['facts']:
+        individual = plan.get('individual')
+        _check(type(individual) is dict and not plan['questions']
+               and (individual.get('purpose_kind') == 'free'
+                    or individual.get('purpose_kind') == 'agreed' and individual.get('agreed_contact') is True))
     return row[0]['revision'], plan
 
 

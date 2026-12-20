@@ -1,16 +1,19 @@
 """План на срезе одного контакта. Публикация определяет права и адреса полей."""
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from time import monotonic
 from uuid import uuid4
 
 from . import dialog_plan
 from .commands import utc
 from .field_values import needs_spoken
 from .schema import validate_card
+from .plan_rules import plan_rules
 
 
 def _digest(obj):
@@ -77,6 +80,8 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
     blocks = snapshot['blocks']
     dialogue, schema, funnel = (blocks[k] for k in ('dialogue', 'schema', 'funnel'))
     fields = dialog_plan._fields(snapshot)
+    rules = plan_rules(blocks)
+    optional = {q['path'] for q in rules['optional_questions']}
     typed = validate_card(schema, _fields(schema, stored))['card']
     # Не дублируем реквизиты контакта и служебные поля в сохранённой карте.
     card = {}
@@ -122,6 +127,9 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
                                   expires_at=expiry, reason=reason, skip=not reason))
             if not reason:
                 continue
+            if path in optional:
+                skipped.append(dict(path=path, item_id=item, reason='conditional'))
+                continue
             if not field.get('ask_in_call') or table in waiting_tables:
                 skipped.append(dict(path=path, item_id=item,
                                     reason='not_permitted' if not field.get('ask_in_call') else 'await_item'))
@@ -136,9 +144,18 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
                 priority += 5
             questions.append(dict(id=f'q{revision}-{len(questions)+1}', path=path, item_id=item,
                                   text=dialog_plan.field_descriptor(field)['question'], priority=priority,
+                                  purpose='verify' if reason != 'missing' else 'collect',
                                   required=bool(field.get('required_for_completion')), reason=reason,
                                   confirmation='spoken' if needs_spoken(field) else 'direct', skip='confirmed'))
     _sort(questions)
+    if rules['purpose_kind'] == 'agreed':
+        from .funnel import _CALLBACKS
+        proof = stored.get('time_agreement') or {}
+        # Согласие и срок всё равно независимо проверяются планировщиком при допуске.
+        rules['agreed_contact'] = bool(basis in _CALLBACKS and proof.get('T') and proof.get('D')
+                                       and proof['T'] == stored.get('callback_at') and utc(proof['D']) > now)
+    if rules['purpose_kind'] == 'free':
+        questions.clear()
     version = stored.get('card_version', 0)
     if type(version) is not int or version < 0:
         raise ValueError('card_version')
@@ -146,7 +163,7 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
     approved = manager_context(snapshot['profile'])
     preferences = dict(role=approved['manager_role'], style=approved['style'], instructions=approved['preferences'])
     profile = dict(preferences, language=snapshot['profile'].get('language', 'ru'))
-    return dict(revision=revision, schema=deepcopy(schema), profile=deepcopy(profile), preferences=preferences,
+    return dict(**rules, revision=revision, schema=deepcopy(schema), profile=deepcopy(profile), preferences=preferences,
                 card_version=version, config_version=snapshot['config_version'], manager_version=snapshot['manager_version'],
                 stage=stage, card=card, facts=facts, may_restate=list(may_restate), goal=dialogue['goal'], purpose=basis,
                 branches=_branches(funnel, fields), known=known, skipped=skipped, questions=questions,
@@ -160,13 +177,39 @@ def build_map(snapshot, stored, *, revision=1, basis='initial', at=None):
 
 
 def _finished(mapping):
+    if mapping.get('purpose_kind') == 'free':
+        return False
+    if mapping.get('purpose_kind') == 'agreed':
+        return not mapping.get('agreed_contact')
     questions = mapping['questions']
     return not questions or (not any(q['required'] for q in questions)
                              and any(f.get('required_for_completion') for f in dialog_plan._fields(
                                  {'blocks': {'schema': mapping['schema']}}).values()))
 
 
-def _payload(mapping, permitted, salt):
+def _protect(mapping, allowed, texts, extra=()):
+    """Известное скрытое значение нельзя вынести через вопрос к другому полю."""
+    import unicodedata
+
+    def words(value):
+        return ' '.join(re.findall(r'[\w]+', unicodedata.normalize('NFKC', str(value)).casefold().replace('ё','е')))
+
+    hidden = [k['value'] for k in mapping['known'] if k['path'] not in allowed]
+    hidden.extend(extra)
+    fields = dialog_plan._fields({'blocks': {'schema': mapping['schema']}})
+    for path, field in fields.items():
+        if path not in allowed:
+            hidden.extend((path, field.get('label')))
+    candidates = [' ' + words(text) + ' ' for text in texts if text]
+    for value in hidden:
+        if value is None or isinstance(value, bool):
+            continue
+        token = words(value)
+        if token and any(' ' + token + ' ' in text for text in candidates):
+            raise ValueError('export_denied')
+
+
+def _payload(mapping, permitted, salt, *, private=()):
     """Никаких ключей карточки, внутреннего номера строки, цитат или открытого списка контактов."""
     fields = dialog_plan._fields({'blocks': {'schema': mapping['schema']}})
     allowed = set(permitted)
@@ -192,7 +235,7 @@ def _payload(mapping, permitted, salt):
                                question=question['text'] if question else ''))
         if question:
             proposals[path, name] = question
-    if not proposals:
+    if not proposals and (mapping.get('purpose_kind') not in ('free', 'agreed') or 'goal' not in allowed):
         raise ValueError('no_allowed_questions')
     branches = [dict(field=b['field'], item_alias=alias(b['field'], b['item_id']),
                      op=b['op'], value=b['value'], action=b['action'])
@@ -200,6 +243,9 @@ def _payload(mapping, permitted, salt):
     data = {k: mapping[k] if k in allowed else '' for k in ('goal', 'stage', 'purpose')}
     data.update(fields=projection, branches=branches,
                 preferences={k: v if k in allowed else '' for k, v in mapping['preferences'].items()})
+    texts = [data['goal'], data['stage'], data['purpose'], *data['preferences'].values()]
+    texts.extend(text for field in projection for text in (field['label'],field['question'],field['unit']))
+    _protect(mapping, allowed, texts, private)
     return data, proposals
 
 
@@ -269,23 +315,27 @@ def settings(dual, owner, campaign, *, path):
     if dual.owner != owner or not path or dual.path != Path(path).resolve():
         raise PermissionError('Владелец очереди не совпадает с владельцем политики')
     options = {name: dual.options(name, campaign) for name in ('call_plan', 'turn_review', 'call_review')}
-    if not any(o['enabled'] for o in options.values()):
+    mandatory = options['call_plan']['required'] and not options['call_plan']['shadow']
+    if not mandatory and not any(o['enabled'] for o in options.values()):
         return None
-    active = any(o['enabled'] and not o['shadow'] for o in options.values())
+    active = mandatory or any(o['enabled'] and not o['shadow'] for o in options.values())
     return dict(options['call_plan'], active=active)
 
 
-def _request(dual, options, mapping, campaign, contact, event):
-    payload, proposals = _payload(mapping, options['fields'], event)
+def _request(dual, options, mapping, campaign, contact, event, context):
+    payload, proposals = _payload(mapping, options['fields'], event, private=context['private'])
     def validate(reply):
-        return validate_proposal(reply, payload, proposals)
+        checked = validate_proposal(reply, payload, proposals)
+        _protect(mapping, set(options['fields']), [q['text'] for q in checked['questions']], context['private'])
+        return checked
 
     result = dual.request(
         'call_plan', scope=dict(campaign=campaign, contact=contact, attempt=event, profile=mapping['manager_version'],
                                 card=mapping['card_version'], plan=mapping['revision']),
         event=event, version=_digest([mapping['config_version'], mapping['card_version'],
                                      mapping['manager_version'], mapping['revision'], options['revision'], payload]),
-        payload=payload, instruction=_INSTRUCTION, validate=validate)
+        payload=payload, instruction=_INSTRUCTION, validate=validate, binding=context['binding'],
+        deadline=context['deadline'], still_valid=context['current'])
     if not dual.current('call_plan', campaign, options['revision']):
         raise ValueError('revoked')
     return _apply(mapping, validate(result), proposals)
@@ -299,11 +349,13 @@ def _compare(*args):
         return
 
 
-def _plan(mapping, snapshot, dual, options, *, contact, event):
+def _plan(mapping, snapshot, dual, options, *, contact, event, context):
     required = snapshot['blocks']['dialogue'].get('individual_required', False) is not False
     source, reason = 'local_card', 'local_card'
+    if options and options['required'] and not options['shadow'] and not options['enabled']:
+        raise ValueError('access_closed:individual_required')
     if options and options['enabled']:
-        args = dual, options, mapping, snapshot['campaign_id'], contact, event
+        args = dual, options, mapping, snapshot['campaign_id'], contact, event, context
         if options['shadow']:
             from threading import Thread
             Thread(target=_compare, args=args, name='plan-shadow', daemon=True).start()
@@ -318,7 +370,7 @@ def _plan(mapping, snapshot, dual, options, *, contact, event):
                     'revoked', 'no_allowed_questions', 'timeout', 'provider_timeout',
                     'invalid_response', 'invalid_plan', 'unsafe_question', 'other_question',
                     'plan_binding', 'invalid_question', 'budget', 'no_key', 'bad_response',
-                    'access_closed', 'export_denied', 'deadline', 'provider_failure') else 'provider_error'
+                    'access_closed', 'export_denied', 'deadline', 'cancelled', 'provider_failure') else 'provider_error'
             else:
                 source, reason = 'deepseek', 'validated'
                 mapping['policy_revision'] = options['revision']
@@ -342,16 +394,79 @@ def session_map(plan, *, who=None):
     if (who is not None and (not isinstance(mapping, dict) or mapping.get('binding') != _binding(
             mapping, who.snapshot_id, who.contact_id, who.reservation_id, who.plan_version))):
         raise ValueError('Карта не соответствует линии')
+    if who is not None and 'request_binding' in mapping:
+        context = mapping['request_binding']
+        if (context.get('run_id') != who.run_id or context.get('revision') != who.revision
+                or context.get('claim_version') != who.claim_version
+                or context.get('admission_version') != who.reservation_version
+                or context.get('manager') != who.manager_id or context.get('publication') != who.config_version):
+            raise ValueError('Устаревшее поколение карты')
     return deepcopy(mapping)
 
 
-def prepare(job, snapshot, revision, dual, options, now):
+def _request_info(snapshot, stored, revision):
+    return dict(publication=snapshot['config_version'], manager=snapshot['manager_id'],
+                schema=_digest(snapshot['blocks']['schema']), revision=revision,
+                snapshot_id=snapshot.get('snapshot_id') or _digest(snapshot),
+                card_snapshot=_digest(stored))
+
+
+def reservation_context(job, snapshot, scope, revision, dual, options, start, clock, placed):
+    """Единственный срок от постановки. Часы сети и календарь кампании не смешиваются."""
+    from .delivery import _window, _promise_window_end, resolve_timezone
+    from .storage import _migration_phone
+
+    reservation = json.loads(job['snapshot'])
+    stored = reservation['card']
+    stage = json.loads(job['timing_policy'])
+    run = json.loads(job['settings'])
+    moment = datetime.fromisoformat(utc(start))
+    limits = [options['timeout'], 5.0]
+    for value in (stage.get('deadline'), run.get('ends_at')):
+        if value:
+            limits.append((datetime.fromisoformat(utc(value))-moment).total_seconds())
+    delivery = stage['delivery']
+    _, opening, end = _window(delivery)
+    local = moment.astimezone(resolve_timezone(reservation['contact'].get('timezone')
+                                              or stage.get('contact_timezone'), delivery.get('timezone')))
+    limits.append((_promise_window_end(local, opening, end)-moment).total_seconds())
+    deadline = placed + min(limits)
+    binding = dict(_request_info(snapshot, stored, revision),
+                   run_id=scope['run_id'], job_id=job['job_id'], plan_version=job['plan_version'],
+                   reservation_id=job['reservation_id'], claim_version=job['reservation_claim'],
+                   admission_version=job['reservation_generation'])
+
+    def still_valid():
+        if monotonic() >= deadline:
+            return False
+        with closing(dual.connect()) as reader:
+            reader.create_function('migration_phone', 1, _migration_phone, deterministic=True)
+            reader.execute('PRAGMA busy_timeout=100')
+            reader.execute('BEGIN')
+            live = dialog_plan._current(reader, scope, job['job_id'], job['reservation_id'],
+                                        job['reservation_claim'], job['reservation_generation'], snapshot)
+            if live is None or live['snapshot'] != job['snapshot'] or live['timing_policy'] != job['timing_policy']:
+                return False
+            latest = reader.execute(
+                'SELECT max(revision) FROM dialog_plan_checked WHERE run=? AND job_id=? AND admission_version=?',
+                (job['run'],job['job_id'],job['reservation_generation'])).fetchone()[0]
+            return (latest == revision and current(reader, live, scope, snapshot, clock()) is None
+                    and dual.current('call_plan', scope['campaign_id'], options['revision'], db=reader))
+
+    private = tuple(reservation['contact'].get(k) for k in ('enterprise','phone')) + tuple(
+        stored.get(k) for k in ('contact','enterprise','manager','name','phone','address','notes'))
+    return dict(binding=binding, deadline=deadline, current=still_valid, private=private)
+
+
+def prepare(job, snapshot, revision, dual, options, now, *, context):
     stored = json.loads(job['snapshot'])['card']
     try:
         local = build_map(snapshot, stored, revision=revision, basis=job['basis'], at=now)
         if _finished(local):
             return dict(status='held', reason='review_no_questions', source='none', plan=None)
-        mapping = _plan(local, snapshot, dual, options, contact=job['contact_id'], event=job['reservation_id'])
+        mapping = _plan(local, snapshot, dual, options, contact=job['contact_id'], event=job['reservation_id'],
+                        context=context)
+        mapping['request_binding'] = dict(context['binding'])
     except (KeyError, TypeError, OverflowError, ValueError) as error:
         reason = str(error) if isinstance(error, ValueError) and str(error).endswith(':individual_required') else 'invalid_card'
         return dict(status='held', reason=reason, source='none', plan=None)
@@ -385,6 +500,14 @@ def current(db, job, scope, snapshot, now, *, mapping=None, dual=None):
             if (type(mapping) is not dict or mapping.get('binding') != _binding(
                     mapping, snapshot['snapshot_id'], job['contact_id'], job['reservation_id'], job['plan_version'])):
                 return 'plan_version'
+            if 'request_binding' in mapping:
+                bound = mapping['request_binding']
+                expected = dict(_request_info(snapshot, stored, mapping['revision']), run_id=scope['run_id'],
+                                job_id=job['job_id'], plan_version=job['plan_version'],
+                                reservation_id=job['reservation_id'], claim_version=job['reservation_claim'],
+                                admission_version=job['reservation_generation'])
+                if bound != expected:
+                    return 'plan_version'
             if (mapping['card_version'] != stored.get('card_version', 0)
                     or mapping['manager_version'] != snapshot['manager_version']
                     or mapping['config_version'] != snapshot['config_version']):
@@ -399,7 +522,7 @@ def current(db, job, scope, snapshot, now, *, mapping=None, dual=None):
                 opts = [dual.options(name, scope['campaign_id'], db=db)
                         for name in ('call_plan', 'turn_review', 'call_review')]
                 if (not any(o['enabled'] and not o['shadow'] for o in opts)
-                        or opts[0]['enabled'] and opts[0]['required'] and not opts[0]['shadow']):
+                        or opts[0]['required'] and not opts[0]['shadow']):
                     return 'plan_revoked'
             if any(k['skip'] and k['expires_at'] and k['expires_at'] <= utc(now) for k in mapping['known']):
                 return 'plan_expired'
@@ -429,19 +552,42 @@ def training_example(name):
 
 def training_map(service, cid, config_version, example, *, dual=None, session_id=None):
     """Только доверенный локальный учебный пример. Никогда не загружаем контакт из очереди."""
-    from .studio_publication import _publish_state
+    from .studio_publication import _publish_state, _published_view
+    placed = monotonic()
     options = settings(dual, service.owner, cid, path=service.path)
     explicit = example is not None and example != 'empty'
-    if not options and not explicit:
-        return None
     view = _publish_state(service, cid, config_version)
+    dialogue = view['blocks']['dialogue']
+    if not options and not explicit:
+        if dialogue.get('individual_required'):
+            raise ValueError('access_closed:individual_required')
+        return None
     stored = deepcopy(example) if isinstance(example, dict) else training_example(example or 'empty')
     local = build_map(view, stored)
     if _finished(local):
         raise ValueError('Нет открытых вопросов для учебного звонка')
     if example == 'repeat':
         local['may_restate'] = ['offers.price']
-    mapping = _plan(local, view, dual, options, contact='training', event=session_id or uuid4().hex)
+        # Только специальная учебная задача допускает эту совместную сверку.
+        # Явное [] в публикации запрещает её и здесь. Шаблон и карточки очереди неизменны.
+        if 'confirmation_groups' not in dialogue:
+            approved = dict(dialogue, confirmation_groups=[['offers.price', 'offers.vat']])
+            local['confirmation_groups'] = plan_rules(dict(view['blocks'], dialogue=approved))['confirmation_groups']
+    session = session_id or uuid4().hex
+    def still_published():
+        # Во время фиксации Dual уже держит короткую транзакцию записи.
+        # Обычный service.db() здесь повторно запустил бы миграции на том же файле.
+        with closing(dual.connect()) as reader:
+            reader.execute('PRAGMA busy_timeout=100')
+            reader.execute('BEGIN')
+            try:
+                return _published_view(service, cid, config_version, reader) == view
+            except (ValueError, PermissionError, LookupError):
+                return False
+
+    context = dict(binding=dict(_request_info(view, stored, local['revision']), training_session=session),
+                   deadline=placed+5, current=still_published, private=())
+    mapping = _plan(local, view, dual, options, contact='training', event=session, context=context)
     if _publish_state(service, cid, config_version) != view:
         raise ValueError('Публикация изменилась во время подготовки')
     if options and not options['active'] and not explicit:

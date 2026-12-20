@@ -150,7 +150,7 @@ class LineQuestions:
 def attach(flow, who, plan, dual, db, actor, script):
     from .dual_plan import session_map
     checked = session_map(plan, who=who)
-    if checked is None:
+    if checked is None or (not checked['questions'] and checked.get('purpose_kind') in ('free', 'agreed')):
         return flow
     mapped = LineQuestions(who, checked, dual, db=db, actor=actor, script=script)
 

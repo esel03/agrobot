@@ -261,7 +261,12 @@ class Dual:
         if deadline is not None and (type(deadline) not in (int,float) or not isfinite(deadline)):
             raise DualError('invalid_deadline')
         def check():
-            if still_valid is not None and still_valid() is not True:
+            if monotonic() >= deadline:
+                raise DualError('deadline')
+            valid = still_valid is None or still_valid() is True
+            if monotonic() >= deadline:
+                raise DualError('deadline')
+            if not valid:
                 raise DualError('cancelled')
         profile = operation == 'profile_draft'
         keys = {'manager', 'profile'} if profile else {'campaign', 'attempt', 'contact', 'profile', 'plan', 'card'}

@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from time import monotonic
 from uuid import uuid4
 
 from . import data_policy, resources, scheduler
@@ -156,7 +157,8 @@ def _prepare(gate, policy, client, scope, snapshot, revision):
 
 
 def _current(db, scope, job_id, reservation_id, claim_version, admission_version, snapshot):
-    job = db.execute('''SELECT j.*,s.snapshot,r.settings,c.body FROM attempt_runs r
+    job = db.execute('''SELECT j.*,s.snapshot,r.settings,c.body,s.claim_version AS reservation_claim,
+               s.admission_version AS reservation_generation,a.timing_policy FROM attempt_runs r
         JOIN attempt_jobs j ON j.run=r.id JOIN reservations s USING(run,job_id,reservation_id)
         JOIN reservation_progress g ON g.run=s.run AND g.reservation_id=s.reservation_id
             AND g.admission_version=s.admission_version AND g.check_id IS NULL
@@ -191,6 +193,7 @@ def _current(db, scope, job_id, reservation_id, claim_version, admission_version
 
 def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, admission_version,
                         snapshot, revision, policy, client, now, dual=None):
+    placed = monotonic()
     stale = dict(status='stale', reason='not_current', source='none', plan=None)
     if (not _matches(scope, snapshot) or not _id(job_id) or not _id(reservation_id)
             or not all(map(_version, (claim_version, admission_version, revision)))):
@@ -231,8 +234,15 @@ def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, adm
             mode = 'unknown'
         gate = _gate(mode, policy, snapshot)
         denial = None
+        context = None
         if options:
             denial = dual_plan.current(db, job, scope, snapshot, started)
+            if not denial:
+                try:
+                    context = dual_plan.reservation_context(job, snapshot, scope, revision, dual, options,
+                                                            started, now, placed)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    denial = 'plan_invalid'
         if active:
             mode = options['mode']
             gate = dict(allowed=bool(options['enabled'] and not denial), filter_version='call_plan.v1',
@@ -247,11 +257,11 @@ def prepare_dialog_plan(db, scope, job_id, *, reservation_id, claim_version, adm
     if active and denial:
         result = dict(status='held', reason=denial, source='none', plan=None)
     elif active:
-        result = dual_plan.prepare(job, snapshot, revision, dual, options, started)
+        result = dual_plan.prepare(job, snapshot, revision, dual, options, started, context=context)
     else:
         if options and options['enabled'] and not denial:
             # Теневой режим не меняет ни публикацию, ни допуск исходной кампании.
-            dual_plan.prepare(job, snapshot, revision, dual, options, started)
+            dual_plan.prepare(job, snapshot, revision, dual, options, started, context=context)
         result = _prepare(gate, policy, client, scope, snapshot, revision)
     with db:
         begin_write(db)

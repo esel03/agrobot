@@ -77,6 +77,9 @@ def _validate_blocks(blocks, profile):
         validate_funnel(blocks['schema'], blocks['funnel'])
     except ValueError as exc:
         raise ValueError(f'funnel: {exc}') from exc
+    if any(k in dialogue for k in ('plan_purpose', 'confirmation_groups', 'optional_questions')):
+        from .plan_rules import plan_rules
+        plan_rules(blocks)
     tools = blocks['actions'].get('tools')
     validate_tools(tools)
     for tool in tools:
