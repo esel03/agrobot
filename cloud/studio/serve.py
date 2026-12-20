@@ -9,21 +9,41 @@ slots=3
 model_name='Qwen3-14B-Q4_K_M' if model14 else 'Qwen3-4B-Q4_K_M'
 digest='500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0' if model14 else '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
 store=base/('lab' if probe else 'private')
-release=base/'release'
-info={"revision":"c4a742a2ffeb2929f77e995f463781feebd53a65","run":"20261220-084713-328774","web":"2b31642f35a242b12c37f5d04e031c6743fd71f5771c9ad5156dd0e25760e812","source":"ba2949e5ced8395101d5c4719d21ab1ce24ff278e890a75c33ad37a047b85b66","studio_remote.py":"663e391818236577ab772cda4d634ec142b83a993a3b7f4c7ab43fa77f9fd714","studio_engine.py":"25e837f01e0cdbef683a1bdbe1c1817183266b116bc6bac71019058ce547f00a"}
+release=Path(__file__).resolve().parent
+root=release.parents[1]
 os.umask(0o077)
 resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-for name in ['studio_remote.py','studio_engine.py']:
-    assert hashlib.sha256((base/name).read_bytes()).hexdigest()==info[name]
-remote=runpy.run_path(str(base/'studio_remote.py'))
-print("Verifying stage 52",flush=True)
-data=remote['snapshot'](info)
-class Health:
-    def check(self): pass
+
+def snapshot():
+    import json, re
+    manifest=json.loads((root/'release.json').read_text())
+    revision=manifest['revision']
+    if not re.fullmatch('[a-f0-9]{40}',revision) or root.name!=revision:
+        raise ValueError('Invalid release revision')
+    data={}
+    for name,digest in manifest['files'].items():
+        if not re.fullmatch(r'(?:agrobot/(?:static/)?|cloud/studio/(?:asterisk/)?)[A-Za-z0-9_.-]+',name):
+            raise ValueError('Unexpected release file')
+        path=root/name
+        if not path.is_file() or path.resolve()!=path or path.stat().st_size>2**20:
+            raise ValueError('Invalid release path')
+        payload=path.read_bytes()
+        if hashlib.sha256(payload).hexdigest()!=digest:
+            raise ValueError('Release file changed: '+name)
+        if name.startswith('agrobot/'):
+            data[name[8:]]=payload
+    actual={str(f.relative_to(root)) for p in (root/'agrobot',release) for f in p.rglob('*') if f.is_file()}
+    if actual!=set(manifest['files']) or 'web.py' not in data:
+        raise ValueError('Incomplete release')
+    return revision,data
+
+revision,data=snapshot()
+print('Agrobot Studio',revision,flush=True)
+remote=runpy.run_path(str(release/'runtime.py'))
 if model14:
     del remote['MODELS']['models/Qwen3-4B-Q4_K_M.gguf']
     remote['MODELS']['models/'+model_name+'.gguf']=digest
-remote['verify_models'](Health())
+remote['verify_models']()
 def change(module,old,new):
     content=data[module].decode()
     if content.count(old)!=1:
@@ -50,24 +70,6 @@ elif bench:
     data['card_probe.py']=(release/'card_probe.py').read_bytes()
 for name in ['phone_chat.py','phone_api.py','phone_dialogue.py','phone_stream.py','phone_pronunciation.py','phone_rephrase.py']:
     data[name]=(release/name).read_bytes()
-# Overlay the published studio only after verifying the immutable stage 52 snapshot.
-STUDIO_SHA256 = """
-aa496d4eb4ce31fe36dc640478d638400ce552040a70de3c303245ee1cd6a25d  api_reports.py
-d6e4d8b25d9f742f2e895b131dca17d1136a01aa20290925ec31b897fca2ccc8  call_statistics.py
-808d6a956e6440773dc1d5908b459a88c30f7b3c4d0f07424e4976267382a42f  evidence.py
-7832d742d3dcec2f352fa263c19e89e1def23238396af872123419fdde1a34cd  web.py
-e314dbcc0c4e21f04322468f3d6ffa33a75c57a56b7a33e205943b32049135ad  ui_fonts.py
-7cfcf18a2f7f86f34d96c79b5abdbecf74e3a081f043ea4e900fa27d95819fe6  static/index.html
-17377632e6e6dd5fd32dfa02598ff14e377313fb09309c1460d2d492ff48dbf2  static/app.js
-2242c8f1cb5f7d20defa4f5a8370f7167d26d9558f419266ebf88f9c897f12e6  static/style.css
-"""
-STUDIO_FILES = {name: digest for digest, name in (line.split() for line in STUDIO_SHA256.strip().splitlines())}
-for name, expected in STUDIO_FILES.items():
-    path=release/'studio'/name
-    payload=path.read_bytes()
-    if hashlib.sha256(payload).hexdigest()!=expected:
-        raise ValueError('Studio file changed: '+name)
-    data[name]=payload
 web=data['web.py'].decode()
 assert web.count('    return app\n')==1
 web=web.replace('    return app\n','    from .phone_api import install\n    install(app,service,studio)\n    return app\n')
@@ -85,6 +87,14 @@ elif bench:
     web=web.replace('    return app\n','    from .compare_calls import run\n    from .card_probe import run as card_run\n    cards = Reports(Path(db_path).with_name("card.sqlite"), owner_id, dids=dids, lines=lines, skills=skills)\n    cards.voices = service.voices\n    cards.stock = None\n    card_run(studio,cards)\n    run(studio,service)\n    raise SystemExit(0)\n')
 data['web.py']=web.encode()
 print('Phone overlay',hashlib.sha256(b''.join(data[x] for x in sorted(data))).hexdigest(),flush=True)
+if '--check' in sys.argv:
+    for name,payload in data.items():
+        if name.endswith('.py'):
+            compile(payload,name,'exec')
+    if b'/statistics' not in data['web.py'] or b'install(app,service,studio)' not in data['web.py']:
+        raise RuntimeError('Missing studio endpoints')
+    print('Release and models verified',len(data),flush=True)
+    raise SystemExit(0)
 work=store/'sandbox'
 work.mkdir(mode=0o700)
 ticket=store/'entry'
@@ -97,7 +107,7 @@ try:
         dest=work/'agrobot'/name
         dest.parent.mkdir(parents=True,exist_ok=True)
         dest.write_bytes(payload)
-    engine=(base/'studio_engine.py').read_text()
+    engine=(release/'engine.py').read_text()
     engine=engine.replace("Qwen3-4B-Q4_K_M.gguf",model_name+".gguf")
     if not probe:
         engine=engine.replace("private = Path('/tmp/studio')","private = Path('/campaign_db')").replace('private.mkdir(mode=0o700)','private.mkdir(mode=0o700,exist_ok=True)')
@@ -133,7 +143,7 @@ try:
         while ready and ready!=b'STUDIO_READY_STOCK':
             ready=proc.stdout.readline().strip()
         assert ready==b'STUDIO_READY_STOCK', (ready,proc.poll())
-        remote['clean'](info)
+        if snapshot()[0]!=revision: raise RuntimeError('Release changed during startup')
         assert (work/'run/sock').is_socket()
         ticket.write_bytes(login)
         del login
