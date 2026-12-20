@@ -126,7 +126,7 @@ def _inspect(db, run, params, snapshot, job, live, instant):
     return dict(item, reason='eligible' if places['priority'] else 'priority')
 
 
-def _finish_one(db, owner):
+def _finish_one(db, owner, *, dual=None):
     """Continue an interrupted UI result first. It never needs a live ARI control.
 
     A pending refusal owns its recipient, not the database-wide background slot.
@@ -170,7 +170,7 @@ def _finish_one(db, owner):
                     if db.execute("SELECT 1 FROM reservation_progress WHERE background='running'").fetchone():
                         return None
                     continue
-        result = post_call.finalize(db, scope, packet)
+        result = post_call.finalize(db, scope, packet, dual=dual)
         if result.get('outcome') == 'blocked' and result.get('reason') == 'refusal_pending':
             # A hold may arrive after selection or survive a crash. Retain the
             # original order, packet, claim and refusal for the normal retry.
@@ -296,7 +296,7 @@ class AutonomousQueue:
             with closing(storage.connect(self.path)) as db:
                 if self._stop.is_set():
                     return dict(mode='stopped', receipt=None)
-                _finish_one(db, self.owner)
+                _finish_one(db, self.owner, dual=self._dual)
             if not self._enabled or not any(a._controlled() and a._dids for a in self._adapters.values()):
                 return self.observe()
             # Later-stage recovery and its dependencies are optional for UI 38.

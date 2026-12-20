@@ -470,10 +470,13 @@ def _conversation(packet, projection):
                 open_question=bool(pending), hangup=machine)
 
 
-def _evaluate(db, run, row):
+def _evaluate(db, run, row, *, prepared=None, report=None):
     """Одна проекция для правила и записи. Допуск проверяется в той же транзакции."""
     inputs = _projection_inputs(db, row)
     projection = _merge(**inputs)
+    if prepared is not None:
+        from . import dual_final
+        report.update(dual_final.apply(db, row, inputs, projection, prepared))
     packet, stored, view = row['packet'], inputs['stored'], inputs['view']
     params = json.loads(run['settings'])
     contact = _contact(db, run, row['contact_id'])
@@ -491,11 +494,17 @@ def _evaluate(db, run, row):
     ctx = dict(technical_status=line, stage=stored.get('stage'), refusal_status=status,
                refusal_reason=None if refusal == 'active' else refusal.removeprefix('refused_'))
     issue = _review_reason(db, row, projection, contact)
+    if not issue and report and (report.get('mandatory') or report.get('status') == 'manual_review'):
+        issue = 'dual_review_required'
     if not issue and stored.get('stop_requested'):
         issue = 'stop_requested'
     now = completion._now()
     if line == 'answered':
         ctx.update(_conversation(packet, projection))
+        if report and any(c['decision'] == 'verified' for c in report.get('changes', ())):
+            ctx.update(qualify=not ctx['hangup'], silence=ctx['hangup'])
+        if report and report.get('stopped') == 'busy':
+            ctx.update(busy=True, open_question=True)
         if issue == 'blocked' and status == refusal == 'active':
             ctx['qualify'] = False
         if not issue and (not job or job['job_id'] != packet['job_id'] or job['attempt_id'] != packet['attempt_id']
@@ -567,8 +576,12 @@ def _save_card(db, row, stored, projection, decision, event):
                (json.dumps(card, allow_nan=False), row['run'], row['contact_id']))
 
 
-def finalize(db, actor, packet):
+def finalize(db, actor, packet, *, dual=None):
     """Применить выданную работу либо прочесть неизменную квитанцию её применения."""
+    report, prepared = {}, None
+    if dual is not None:
+        from . import dual_final
+        prepared = dual_final.prepare(db, actor, packet, dual)
     with handoff, db:
         begin_write(db)
         run, row = _accepted(db, actor, packet)
@@ -593,7 +606,7 @@ def finalize(db, actor, packet):
             # Запрет фиксирует RefusalStore независимо от отката Post-Call.
             return dict(outcome='blocked', reason='refusal_pending')
 
-        decision, projection, stored, view, job = _evaluate(db, run, row)
+        decision, projection, stored, view, job = _evaluate(db, run, row, prepared=prepared, report=report)
         now = completion._now()
         stamp = utc(now)
         event = dict(completion._key(row), kind='result_applied', occurred_at=stamp, packet_id=packet['event_id'],
@@ -627,5 +640,7 @@ def finalize(db, actor, packet):
         # Keep the evidence and the card in the same transaction.
         from . import evidence, post_call_materials
         evidence.install(db)
+        if report:
+            dual_final.save(db, row, event, report)
         post_call_materials.bind_post_call(db, actor, packet, projection, dict(event, **receipt))
     return dict(event, **receipt)

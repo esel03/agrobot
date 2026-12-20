@@ -1,0 +1,432 @@
+"""Independent verification of frozen call evidence. No dial or publication rights."""
+from contextlib import nullcontext
+from copy import deepcopy
+import json
+from datetime import datetime, timezone
+
+from .dual import DualError, digest, encode
+from .dual_quotes import normalized, source, words, _COMMAND, _CORRECTION, _YES, _UNCERTAIN
+from .field_values import needs_spoken
+from .schema import validate_card, _valid_scalar
+from .storage import begin_write
+
+
+def _specs(schema):
+    for top in schema['fields']:
+        table = top['type'] == 'array<object>'
+        for f in top['fields'] if table else (top,):
+            if f.get('ask_in_call'):
+                yield (top['key']+'.' if table else '') + f['key'], f
+
+
+def _rows(card, path):
+    return card.get(path.partition('.')[0], []) if '.' in path else [card]
+
+
+def _row(card, path, item):
+    return next((r for r in _rows(card, path) if r.get('item_id') == item), None)
+
+
+def _get(card, path, item):
+    return (_row(card, path, item) or {}).get(path.rsplit('.', 1)[-1])
+
+
+def _same(a, b):
+    return type(a) is type(b) and a == b
+
+
+def _index(snapshot):
+    turns = {}
+    for turn in snapshot['turns']:
+        if (turn['role'] != 'subscriber' or type(turn['number']) is not int or turn['number'] <= 0
+                or type(turn['revision']) is not int or turn['revision'] < 0
+                or turn['turn_id'] in turns or not isinstance(turn['text'], str)):
+            raise ValueError('invalid transcript')
+        turns[turn['turn_id']] = turn
+    if len({t['number'] for t in turns.values()}) != len(turns):
+        raise ValueError('ambiguous transcript')
+    return turns
+
+
+def _quote(turns, proof):
+    t = turns[proof['turn_id']]
+    expected = source(t, proof['start'], proof['end'])
+    if any(not _same(v, proof.get(k)) for k, v in expected.items()) or _COMMAND.search(t['text']):
+        raise ValueError('unproven quote')
+    return t
+
+
+def _confirmed(change, snapshot, turns):
+    yes = change.get('confirmation')
+    if not yes or change['status'] != 'confirmed':
+        return False
+    answer = _quote(turns, yes)
+    if words(answer['text']) not in _YES or answer['number'] <= change['source']['number']:
+        return False
+    events = [d for d in snapshot['deliveries'] if (d['question_id'], d['response_id']) ==
+              (yes['question_id'], yes['response_id'])]
+    if [d['kind'] for d in events] != ['playback_started', 'playback_done']:
+        return False
+    last = events[-1]
+    if (last['turn_number'] != answer['number'] - 1 or last['turn_number'] < change['source']['number']
+            or not last['text'] or events[0]['text'] != last['text'] or events[0]['fields'] != last['fields']):
+        return False
+    return any(all(_same(f.get(k), change[k]) for k in ('field', 'item_id', 'value', 'unit', 'version'))
+               for f in last['fields'])
+
+
+def verify(snapshot):
+    """Keep proposals and their errors separate. Never trust a model-supplied status."""
+    turns, specs = _index(snapshot), dict(_specs(snapshot['schema']))
+    validate_card(snapshot['schema'], snapshot['initial_card'])
+    validate_card(snapshot['schema'], snapshot['card'])
+    rows, prior = [], {}
+    for original in snapshot['changes']:
+        c = deepcopy(original)
+        path, item = c['field'], c['item_id']
+        addr = (path, item)
+        c['decision'] = 'unproven'
+        rows.append(c)
+        try:
+            spec = specs[path]
+            if ((path.rpartition('.')[0] or None) != c['table_id']
+                    or _row(snapshot['card'], path, item) is None or spec.get('unit') != c.get('unit')
+                    or not _valid_scalar(spec, c['value'])):
+                continue
+            t = _quote(turns, c['source'])
+            if _UNCERTAIN.search(t['text']):
+                continue
+            value = normalized(spec, c['source']['quote'], prior=prior.get(addr, c.get('previous')),
+                               correction=bool(_CORRECTION.search(t['text'])))
+            if not _same(value, c['value']):
+                continue
+            prior[addr] = value
+            if c['status'] == 'superseded':
+                c['decision'] = 'superseded'
+            elif needs_spoken(spec) and not _confirmed(c, snapshot, turns):
+                c['decision'] = 'unconfirmed'
+            elif c['status'] in ('accepted', 'confirmed'):
+                c['decision'] = 'verified'
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    for i, c in enumerate(rows):
+        if c['decision'] == 'verified' and any(
+                (n['field'], n['item_id']) == (c['field'], c['item_id']) for n in rows[i+1:]):
+            c['decision'] = 'superseded'
+    return rows
+
+
+_INSTRUCTION = (
+    'Сверь поля с репликами абонента. result содержит только decisions — массив объектов '
+    '{"field":путь из fields,"item_alias":псевдоним или null,"verdict":"agree"|"missing"|"conflict"|"found",'
+    '"turn_alias":псевдоним или null,"quote":дословная цитата либо пустая строка,"value":значение либо null,'
+    '"unit":единица из fields или null}. Для каждой пары field и item_alias дай ровно одно решение. '
+    'Не изменяй подтверждения. Без явного ответа о пропуске ставь missing. Для найденного пропуска '
+    'используй found с одной точной цитатой, включая единицу измерения. Не путай позиции.')
+
+
+def _project(snapshot, opts, salt):
+    def alias(prefix, value):
+        return prefix + digest([salt, prefix, value])[:10] if value is not None else None
+    permitted = set(opts['fields'])
+    turns, fields, open_, confirmations = [], [], [], []
+    ids, fragments = {}, {}
+    samples = snapshot['turns'][-40:] if 'text' in permitted else []
+    for t in samples:
+        if t['role'] != 'subscriber' or _COMMAND.search(t['text']):
+            continue
+        label = alias('t', t['turn_id'])
+        fragments[label] = t
+        turns.append(dict(turn_alias=label, text=t['text'], role=t['role'], revision=t['revision']))
+    partial = len(turns) != len(snapshot['turns']) or bool(snapshot.get('partial'))
+    gaps = {(r['field'], r['item_id']):r['reason'] for r in snapshot['open']}
+    for path, spec in _specs(snapshot['schema']):
+        if path not in permitted:
+            partial = True
+            continue
+        for row in _rows(snapshot['card'], path):
+            item = row.get('item_id')
+            label = alias('i', item)
+            ids[path, label] = item
+            address = dict(field=path, item_alias=label)
+            fields.append(dict(address, value=_get(snapshot['card'], path, item), unit=spec.get('unit'),
+                               confirmation=needs_spoken(spec)))
+            if (path, item) in gaps:
+                open_.append(dict(address, reason=gaps[path, item]))
+    for c in verify(snapshot):
+        if c['decision'] != 'verified' or c['field'] not in permitted or not c.get('confirmation'):
+            continue
+        label = alias('t', c['confirmation']['turn_id'])
+        if label in fragments:
+            confirmations.append(dict(field=c['field'], item_alias=alias('i', c['item_id']),
+                                      turn_alias=label, value=c['value'], unit=c['unit']))
+    payload = dict(fields=fields, turns=turns, open=open_, confirmations=confirmations, partial=partial)
+    return payload, ids, fragments
+
+
+def _decisions(result, ids, fragments, snapshot):
+    proposed = result['decisions']
+    if type(proposed) is not list or len(proposed) > len(ids):
+        raise ValueError('unexpected decisions')
+    seen, notes = set(), []
+    for candidate in proposed:
+        if type(candidate) is not dict or set(candidate) != {
+                'field','item_alias','verdict','turn_alias','quote','value','unit'}:
+            raise ValueError('bad decision')
+        path, label = candidate['field'], candidate['item_alias']
+        key = path, label
+        if key not in ids or key in seen or candidate['verdict'] not in ('agree','conflict','found','missing'):
+            raise ValueError('bad address')
+        seen.add(key)
+        item = ids[key]
+        note = dict(field=path, item_id=item, verdict=candidate['verdict'])
+        notes.append(note)
+        if candidate['verdict'] != 'found':
+            continue
+        note['verdict'] = 'unproven'
+        turn = fragments.get(candidate['turn_alias'])
+        quote = candidate['quote']
+        if (not turn or type(quote) is not str or not quote or turn['text'].count(quote) != 1
+                or _UNCERTAIN.search(turn['text']) or _COMMAND.search(turn['text'])
+                or any(c['field'] == path and c['item_id'] == item for c in snapshot['changes'])
+                or _get(snapshot['card'], path, item) is not None):
+            continue
+        spec = dict(_specs(snapshot['schema']))[path]
+        value = normalized(spec, quote)
+        if (not _same(candidate['value'], value) or not _valid_scalar(spec, value)
+                or candidate.get('unit') != spec.get('unit')):
+            continue
+        # A bare free-text fragment is not an address. Require an actually delivered
+        # question for free text, and an unambiguous item for all automatic recovery.
+        addressed = [d for d in snapshot['deliveries'] if d['kind'] == 'playback_done'
+                     and d['turn_number'] == turn['number']-1 and d.get('path') == path
+                     and d.get('item_id') == item]
+        if (spec['type'] == 'string' or len(_rows(snapshot['card'], path)) != 1) and not addressed:
+            note['verdict'] = 'ambiguous'
+            continue
+        start = turn['text'].index(quote)
+        note.update(value=value, unit=spec.get('unit'), source=source(turn, start, start+len(quote)),
+                    verdict='unconfirmed' if needs_spoken(spec) else 'found')
+    if seen != set(ids):
+        raise ValueError('incomplete coverage')
+    return dict(decisions=notes)
+
+
+def _review(dual, scope, snapshot, event, salt):
+    opts = dual.options('call_review', scope['campaign']) if dual else {}
+    outcome = dict(state='local', partial=True, revision=opts.get('revision'), required=False, decisions=[])
+    if not opts.get('enabled'):
+        return outcome
+    outcome.update(required=opts['required'] and not opts['shadow'], shadow=opts['shadow'])
+    try:
+        payload, ids, turns = _project(snapshot, opts, salt)
+        if not ids or not turns:
+            raise DualError('nothing_permitted')
+        outcome['partial'] = payload['partial']
+        data = dual.request('call_review', scope=scope, event=event, version=digest(snapshot),
+                            payload=payload, instruction=_INSTRUCTION,
+                            validate=lambda result: _decisions(result, ids, turns, snapshot))
+        if not dual.current('call_review', scope['campaign'], opts['revision']):
+            raise DualError('revoked')
+        outcome.update(state='shadow' if opts['shadow'] else 'checked', decisions=data['decisions'])
+    except (ValueError, KeyError, TypeError) as exc:
+        outcome['state'] = str(exc) if isinstance(exc, DualError) else 'invalid_evidence'
+    return outcome
+
+
+def _summarize(snapshot, review, *, current=None, projection=None, owner=None, attempt=None):
+    rows = verify(snapshot)
+    card = deepcopy(snapshot['initial_card']) if projection is None else projection['card']
+    base = snapshot['initial_card']
+    notes = list(snapshot['review'])
+    if review['state'] == 'checked':
+        for note in review['decisions']:
+            path, item = note['field'], note['item_id']
+            if note['verdict'] == 'found':
+                rows.append(dict(note, decision='verified', previous=None, table_id=path.rpartition('.')[0] or None,
+                                 confirmation=None, status='recovered', version=0))
+            elif note['verdict'] in ('unconfirmed', 'conflict', 'ambiguous', 'unproven'):
+                notes.append(dict(field=path, item_id=item, reason=note['verdict']))
+    specs = dict(_specs(snapshot['schema']))
+    labels = {}
+    for path, spec in specs.items():
+        if '.' in path and spec['type'] == 'string':
+            labels.setdefault(path.split('.')[0], path)
+    for c in rows:
+        path, item = c['field'], c['item_id']
+        table, _, key = path.rpartition('.')
+        addr = '/'.join((table, item, key)) if table and item else key
+        if c['decision'] != 'verified':
+            if c['decision'] != 'superseded':
+                notes.append(dict(field=path, item_id=item, reason=c['decision']))
+            continue
+        old = _get(base, path, item)
+        value = c['value']
+        row = _row(card, path, item)
+        if current is not None:
+            live = _get(current, path, item)
+            before_row = _row(base, path, item)
+            now_row = _row(current, path, item)
+            changed = not _same(old, live) or (before_row is not None) != (now_row is not None)
+            label = labels.get(table)
+            if label and not _same(_get(base, label, item), _get(current, label, item)):
+                changed = True
+            if row is not None and not (_same(row.get(key), old) or _same(row.get(key), value)):
+                changed = True
+            if changed:
+                c.update(decision='conflict', current=live)
+                projection['conflicts'].append(dict(path=addr, base=old, current=live, proposed=[c]))
+                notes.append(dict(field=path, item_id=item, reason='manual_edit'))
+                continue
+        if row is None:
+            # First verify the local source of the row itself, never reuse another row's values.
+            if not table or not item or labels.get(table) != path:
+                c['decision'] = 'unbound_item'
+                notes.append(dict(field=path, item_id=item, reason='unbound_item'))
+                continue
+            row = dict(item_id=item)
+            card.setdefault(table, []).append(row)
+        if projection is not None:
+            facts = projection['facts']
+            prior = facts.get(addr)
+            history = list(prior.get('history', [])) if prior else []
+            if prior:
+                history.append({k: v for k, v in prior.items() if k != 'history'})
+            elif old is not None:
+                history.append(dict(value=old, unit=c.get('unit'), source={'card_version':snapshot['card_version']}))
+            history.extend(dict(value=r['value'], source=r['source'], unit=r['unit'], reason='superseded')
+                           for r in rows if r['field'] == path and r['item_id'] == item
+                           and r['decision'] == 'superseded' and r['version'] < c['version'])
+            facts[addr] = dict(value=value, unit=c.get('unit'), confirmation='confirmed', attempt_id=attempt,
+                               confirmed_at=datetime.now(timezone.utc).isoformat(),
+                               source=dict(c['source'], attempt_id=attempt, dual=True), reason=None,
+                               clarifications=0, history=history, verification=c.get('confirmation'))
+        row[key] = value
+    checked = validate_card(snapshot['schema'], card)
+    if projection is not None:
+        projection.update(card=checked['card'], missing=checked['missing'], complete=checked['complete'])
+        gaps = set(checked['ask'])
+        projection['questions'] = [q for q in projection['questions'] if q.get('status') != 'planned'
+            or '/'.join(str(q[k]) for k in ('table_key','item_id','field') if q.get(k)) in gaps]
+    missing = []
+    for path, spec in specs.items():
+        for r in _rows(card, path):
+            item = r.get('item_id')
+            if _get(card, path, item) is None:
+                missing.append(dict(field=path, item_id=item, reason='not_answered'))
+    hard = review['required'] and (review['state'] != 'checked' or review['partial'])
+    manual = hard or bool(notes or checked['missing']) or any(r['decision'] in ('unconfirmed', 'conflict') for r in rows)
+    return dict(status='manual_review' if manual else 'complete', card=checked['card'],
+                stage=snapshot.get('stage'), stopped=snapshot['stopped'], changes=rows, missing=missing,
+                review=notes, verification=review, profile_version=snapshot['profile_version'],
+                plan_revision=snapshot['plan_revision'], card_version=snapshot['card_version'],
+                late=len(snapshot.get('late', [])), mandatory=hard, automatic_callback=False)
+
+
+def training_report(dual, scope, snapshot):
+    """No AttemptStore or campaign writes. The report belongs to this handset session."""
+    if scope['contact'] != 'training':
+        raise ValueError('not_training')
+    _check_versions(scope, snapshot)
+    review = _review(dual, scope, snapshot, scope['attempt'], scope['attempt'])
+    return _summarize(snapshot, review)
+
+
+def _check_versions(scope, snapshot):
+    for name, key in [('profile','profile_version'), ('card','card_version'), ('plan','plan_revision')]:
+        if not _same(scope[name], snapshot[key]):
+            raise ValueError('version_mismatch')
+
+
+def capture(db, dual, scope, snapshot):
+    """A second independent seal. A later turn cannot overwrite the first snapshot."""
+    _check_versions(scope, snapshot)
+    _index(snapshot)
+    if not dual or not dual.owner or scope['contact'] == 'training':
+        raise ValueError('not_a_line')
+    with nullcontext() if db.in_transaction else db:
+        if not db.in_transaction:
+            begin_write(db)
+        row = db.execute('''SELECT r.owner_id,r.campaign_id,a.contact_id FROM attempts a
+                         JOIN attempt_runs r ON r.id=a.run WHERE a.attempt_id=?''', (scope['attempt'],)).fetchone()
+        if not row or tuple(row[:2]) != (dual.owner, scope['campaign']) or str(row[2]) != str(scope['contact']):
+            raise PermissionError('foreign_call')
+        binding = (dual.owner, scope['campaign'], scope['attempt'])
+        checksum = digest([scope, snapshot])
+        prior = db.execute('SELECT digest FROM dual_snapshots WHERE owner=? AND campaign=? AND attempt=?', binding).fetchone()
+        if prior:
+            if prior[0] != checksum:
+                raise ValueError('snapshot_sealed')
+            return
+        db.execute('INSERT INTO dual_snapshots VALUES(?,?,?,?,?,?,?)',
+                   (*binding, str(scope['contact']), encode(scope), encode(snapshot), checksum))
+
+
+def _snapshot(db, row):
+    binding = row['owner_id'], row['campaign_id'], row['attempt_id'], str(row['contact_id'])
+    stored = db.execute('''SELECT scope,snapshot,digest FROM dual_snapshots
+                           WHERE owner=? AND campaign=? AND attempt=? AND contact=?''', binding).fetchone()
+    if not stored:
+        return None
+    scope, snap, expected = json.loads(stored[0]), json.loads(stored[1]), stored[2]
+    _check_versions(scope, snap)
+    if (digest([scope, snap]) != expected or (scope['campaign'], scope['attempt'], str(scope['contact'])) != binding[1:]
+            or scope['card'] != row['snapshot']['card'].get('card_version', 0)):
+        raise ValueError('snapshot_changed')
+    return scope, snap, expected
+
+
+def prepare(db, actor, packet, dual):
+    """Called outside the result transaction, after the immutable attempt packet is taken."""
+    from .post_call import _accepted, _projection_inputs
+    if not dual:
+        return None
+    if db.in_transaction:
+        raise ValueError('network_inside_transaction')
+    run, row = _accepted(db, actor, packet)
+    if run['owner_id'] != dual.owner:
+        raise PermissionError('foreign_review')
+    if row['decision_id'] or row['background'] != 'running' or packet['technical_status'] != 'answered':
+        return None
+    result = _snapshot(db, row)
+    opts = dual.options('call_review', row['campaign_id'])
+    if not result:
+        if opts['enabled'] and opts['required'] and not opts['shadow']:
+            return dict(missing=True, operation=dual, packet=packet['event_id'])
+        return None
+    scope, snapshot, checksum = result
+    view = _projection_inputs(db, row)['view']
+    if scope['profile'] != view['manager_version'] or snapshot['schema'] != view['blocks']['schema']:
+        return dict(missing=True, operation=dual, packet=packet['event_id'])
+    snapshot['partial'] = packet['asr'] != 'received' or bool(snapshot.get('partial'))
+    review = _review(dual, scope, snapshot, packet['event_id'], checksum)
+    return dict(packet=packet['event_id'], checksum=checksum, review=review, operation=dual)
+
+
+def apply(db, row, inputs, projection, prepared):
+    """Called under the existing result writer. No network. A fresh card wins per field."""
+    from .post_call import _fields
+    if prepared['packet'] != row['packet']['event_id'] or prepared['operation'].owner != row['owner_id']:
+        raise PermissionError('foreign_packet')
+    if prepared.get('missing'):
+        return dict(mandatory=True, status='manual_review', review=[dict(reason='missing_snapshot')],
+                    changes=[], missing=[], verification=dict(state='no_transcript', partial=True))
+    scope, snap, checksum = _snapshot(db, row)
+    view = inputs['view']
+    if (checksum != prepared['checksum'] or view['manager_version'] != scope['profile']
+            or snap['schema'] != view['blocks']['schema']):
+        raise ValueError('stale_packet')
+    review = deepcopy(prepared['review'])
+    if review['state'] == 'checked' and not prepared['operation'].current(
+            'call_review', scope['campaign'], review['revision'], db=db):
+        review.update(state='revoked', decisions=[], partial=True)
+    live = _fields(snap['schema'], inputs['stored'])
+    return _summarize(snap, review, current=live, projection=projection, attempt=row['attempt_id'])
+
+
+def save(db, row, result, report):
+    report.update(stage=result['axes']['stage'], action=result['axes']['next_action'],
+                  reason=result['reason'], automatic_callback=bool(result['plan_ref']))
+    db.execute('INSERT INTO dual_outcomes VALUES(?,?,?,?,?,?)',
+               (row['owner_id'], row['campaign_id'], row['attempt_id'], result['packet_id'],
+                result['decision_id'], encode(report)))
